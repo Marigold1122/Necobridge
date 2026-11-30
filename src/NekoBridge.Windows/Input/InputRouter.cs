@@ -225,9 +225,13 @@ internal sealed class InputRouter : IDisposable
         if(next==Guid.Empty||!_layout.Contains(next))return false;
         var size=Size(next);var entry=LayoutSync.Entry(side,x,y,width,height,size.W,size.H);
         _edgePending=true;
-        if(_leftDown)EdgeCrossing?.Invoke(_active,next,entry.X,entry.Y,true);
-        else if(!CompleteCrossing(next,entry.X,entry.Y))_edgePending=false;
-        return true;
+        if(_leftDown)
+        {
+            EdgeCrossing?.Invoke(_active,next,entry.X,entry.Y,true);
+            return true;
+        }
+        try{return CompleteCrossing(next,entry.X,entry.Y);}
+        finally{_edgePending=false;}
     }
     private (int W,int H) Size(Guid id)
     {
