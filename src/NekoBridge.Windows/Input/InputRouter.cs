@@ -256,6 +256,7 @@ internal sealed class InputRouter : IDisposable
                 if(NativeMethods.GetCursorPos(out var point))_localReturnPoint=point;
                 foreach(var key in _physicalKeys)NativeMethods.InjectKey(key.Key,key.Value.Scan,true,key.Value.Extended);
                 foreach(int button in _physicalButtons)InjectButton(button,true);
+                if(!nativeDrag&&target!=_node.LocalId)ParkCursor(positionDirectly:true);
             }
             (_targetWidth,_targetHeight)=Size(target);
             _dragStarting=nativeDrag;
@@ -275,19 +276,28 @@ internal sealed class InputRouter : IDisposable
                 if(dragCommit!=null)Queue(target,dragCommit);
                 foreach(var key in _physicalKeys)Queue(target,new ControlMessage{Kind="key",X=key.Key,Y=key.Value.Scan,Flags=key.Value.Extended?2:0});
                 foreach(int button in _physicalButtons)if(!nativeDrag||button!=1)Queue(target,new ControlMessage{Kind="button",Data=button});
-                if(leavingLocal)ParkCursor();
+                if(leavingLocal&&nativeDrag)ParkCursor();
             }
             ActiveChanged?.Invoke(target);return true;
         }
     }
-    private void ParkCursor()
+    private void ParkCursor(bool positionDirectly=false)
     {
         var screen=System.Windows.Forms.Screen.AllScreens.OrderBy(s=>s.Bounds.Top).ThenByDescending(s=>s.Primary).FirstOrDefault();
         if(screen is null)return;
         var bounds=screen.Bounds;
         var point=CursorParking.ParkingPoint(bounds);
         int x=point.X,y=point.Y;
+        if(positionDirectly)
+        {
+            // The source only needs a local cursor position before it starts forwarding input.
+            if(!NativeMethods.SetCursorPos(x,y))
+                throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error(),"无法停放本机光标。");
+            if(!NativeMethods.GetCursorPos(out var actual)||!CursorParking.ContainsParkedPoint(x,y,actual.X,actual.Y))
+                throw new InvalidOperationException("本机光标未到达停放位置，无法切换屏幕。");
+        }
         _parking.Show(x,y,CursorParking.ShouldDeferShield(bounds,point));
+        if(positionDirectly)return;
         try{NativeMethods.MoveCursor(x,y);}
         catch(System.ComponentModel.Win32Exception ex){RestoreParking();_log($"无法停放光标：{ex.Message}");}
     }
