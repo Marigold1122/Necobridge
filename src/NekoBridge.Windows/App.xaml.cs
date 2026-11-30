@@ -1,8 +1,12 @@
 using System;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows;
+using NekoBridge.Storage;
 
 namespace NekoBridge.Windows;
 
@@ -11,8 +15,39 @@ public partial class App : Application
     [STAThread]
     public static void Main(string[] args)
     {
+        if(args.Length>=2&&args[0]=="--background"&&args[1]==DataLocation.StartupElevationArgument
+           && !AuthorizeStartup(args))return;
         Velopack.VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
         var app=new App();app.InitializeComponent();app.Run();
+    }
+    private static bool AuthorizeStartup(string[] args)
+    {
+        using var identity=WindowsIdentity.GetCurrent();
+        var sid=identity.User?.Value;
+        bool elevated=new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        if(args.Length==3)
+        {
+            if(elevated&&args[2]==sid)return true;
+            MessageBox.Show("管理员自启需要使用当前登录的 Windows 账户。","NekoBridge",MessageBoxButton.OK,MessageBoxImage.Warning);
+            return false;
+        }
+        if(elevated)return true;
+        try
+        {
+            var start=new ProcessStartInfo(Environment.ProcessPath!)
+            { UseShellExecute=true, Verb="runas" };
+            start.ArgumentList.Add("--background");
+            start.ArgumentList.Add(DataLocation.StartupElevationArgument);
+            start.ArgumentList.Add(sid??throw new InvalidOperationException("无法读取当前 Windows 账户。"));
+            using var process=Process.Start(start)??throw new InvalidOperationException("Windows 未启动管理员实例。");
+        }
+        catch(Win32Exception ex) when(ex.NativeErrorCode==1223) { }
+        catch(Exception ex)
+        {
+            LogFailure(ex);
+            MessageBox.Show($"无法以管理员身份启动 NekoBridge：{ex.Message}","NekoBridge",MessageBoxButton.OK,MessageBoxImage.Error);
+        }
+        return false;
     }
     private Mutex? _single;
     protected override void OnStartup(StartupEventArgs e)

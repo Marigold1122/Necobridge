@@ -7,7 +7,6 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using Microsoft.Win32;
 using NekoBridge.Storage;
 
 namespace NekoBridge.Setup;
@@ -108,8 +107,8 @@ public partial class InstallWindow:Window
         var settings=Path.Combine(data,"settings.json");if(!File.Exists(settings))return;
         using var json=JsonDocument.Parse(File.ReadAllText(settings));
         if(!json.RootElement.TryGetProperty("StartWithWindows",out var value)||!value.GetBoolean())return;
-        using var key=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-        key.SetValue("NekoBridge","\""+Path.Combine(install,"NekoBridge.exe")+"\" --background");
+        bool administrator=json.RootElement.TryGetProperty("StartWithWindowsAsAdministrator",out var mode)&&mode.GetBoolean();
+        DataLocation.SetStartupCommand(DataLocation.StartupCommand(Path.Combine(install,"NekoBridge.exe"),true,administrator));
     }
     private void LaunchInstalled()
     {

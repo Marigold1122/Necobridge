@@ -9,6 +9,7 @@ internal static class DataLocation
 {
     internal const string RegistryPath=@"Software\NekoBridge";
     internal const string InstanceMutex=@"Local\NekoBridge-desktop";
+    internal const string StartupElevationArgument="--request-startup-elevation";
     internal static string LegacyDirectory=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NekoBridge");
     internal static string DefaultInstallDirectory=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","NekoBridge");
     internal static string Resolve()
@@ -32,6 +33,19 @@ internal static class DataLocation
         return full;
     }
     internal static bool Same(string a,string b)=>Normalize(a).Equals(Normalize(b),StringComparison.OrdinalIgnoreCase);
+    internal static string? StartupCommand(string executable,bool enabled,bool elevated)
+        => enabled?$"\"{executable}\" --background{(elevated?" "+StartupElevationArgument:"")}":null;
+    internal static void SetStartupCommand(string? command)
+    {
+        using var key=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
+        if(command==null)key.DeleteValue("NekoBridge",false);
+        else key.SetValue("NekoBridge",command);
+    }
+    internal static string? ReadStartupCommand()
+    {
+        using var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
+        return key?.GetValue("NekoBridge") as string;
+    }
     internal static bool Within(string child,string parent)=>Same(child,parent)||Normalize(child).StartsWith(Normalize(parent)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase);
     internal static void EnsureNoLinks(string path)
     {

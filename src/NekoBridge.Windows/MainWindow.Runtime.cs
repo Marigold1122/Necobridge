@@ -17,9 +17,9 @@ using System.Windows.Interop;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
-using Microsoft.Win32;
 using NekoBridge.Windows.History;
 using NekoBridge.Core;
+using NekoBridge.Storage;
 using NekoBridge.Windows.DragDrop;
 using NekoBridge.Windows.Input;
 using Forms = System.Windows.Forms;
@@ -129,6 +129,7 @@ public partial class MainWindow : Window
         LocalPairingAddress.Text=SideIp.Text;
         FootLeft.Text=$"{_state.Settings.DeviceName} · 端口 {_listeningPort}";
         StartWithWindowsCheck.IsChecked=_state.Settings.StartWithWindows;
+        StartupAdministratorCheck.IsChecked=_state.Settings.StartWithWindowsAsAdministrator;
         DarkCheck.IsChecked=_state.Settings.DarkTheme;
         ApplyTheme(_state.Settings.DarkTheme);
         _tray=new Forms.NotifyIcon{Text="NekoBridge · 局域网键鼠共享",Icon=new System.Drawing.Icon(Application.GetResourceStream(new Uri("pack://application:,,,/Assets/nekobridge.ico")).Stream),Visible=true};
@@ -676,15 +677,27 @@ public partial class MainWindow : Window
     private void Startup_Changed(object sender,RoutedEventArgs e)
     {
         if(!_uiReady)return;
-        bool previous=_state.Settings.StartWithWindows;
+        var settings=_state.Settings;
+        bool previous=settings.StartWithWindows,previousAdministrator=settings.StartWithWindowsAsAdministrator;
         try
         {
             bool startup=StartWithWindowsCheck.IsChecked==true;
-            using var key=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-            if(startup)key.SetValue("NekoBridge",$"\"{Environment.ProcessPath}\" --background");else key.DeleteValue("NekoBridge",false);
-            _state.Settings.StartWithWindows=startup;_state.Save();
+            bool administrator=StartupAdministratorCheck.IsChecked==true;
+            var previousCommand=DataLocation.ReadStartupCommand();
+            DataLocation.SetStartupCommand(DataLocation.StartupCommand(Environment.ProcessPath!,startup,administrator));
+            settings.StartWithWindows=startup;
+            settings.StartWithWindowsAsAdministrator=administrator;
+            try{_state.Save();}
+            catch{DataLocation.SetStartupCommand(previousCommand);throw;}
         }
-        catch(Exception ex){_state.Settings.StartWithWindows=previous;_uiReady=false;StartWithWindowsCheck.IsChecked=previous;_uiReady=true;ShowNotice("开机启动设置失败",ex.Message,false);}
+        catch(Exception ex)
+        {
+            settings.StartWithWindows=previous;settings.StartWithWindowsAsAdministrator=previousAdministrator;
+            _uiReady=false;
+            StartWithWindowsCheck.IsChecked=previous;StartupAdministratorCheck.IsChecked=previousAdministrator;
+            _uiReady=true;
+            ShowNotice("开机启动设置失败",ex.Message,false);
+        }
     }
     private nint WindowMessages(nint hwnd,int message,nint wParam,nint lParam,ref bool handled)
     {
