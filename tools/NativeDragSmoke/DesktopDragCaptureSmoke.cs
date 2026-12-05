@@ -34,21 +34,26 @@ internal static class DesktopDragCaptureSmoke
         // Coordinates are intentionally outside every desktop. The real worker
         // performs token/PID/pipe checks but must not open a window or move input.
         var args=FormattableString.Invariant($"{DesktopDragCapture.Argument} {nonce:N} {Environment.ProcessId} {int.MaxValue} {int.MaxValue}");
-        using var worker=DragSourceAccess.Elevated
-            ? OpenElevatedWorker(args)
-            : Process.Start(new ProcessStartInfo(Environment.ProcessPath!,args){UseShellExecute=false,CreateNoWindow=true})!;
-        using var pipe=new NamedPipeClientStream(".",$"NekoBridge-DesktopDrag-{nonce:N}",PipeDirection.In,PipeOptions.Asynchronous,TokenImpersonationLevel.Anonymous);
-        await pipe.ConnectAsync(ct);
-        await MustReject(pipe,ct,"拖放已取消或光标已离开桌面。");
-        await worker.WaitForExitAsync(ct);
-        if(worker.ExitCode!=1)throw new IOException("Worker did not reject invalid pointer normally");
-        Console.WriteLine(DragSourceAccess.Elevated?"PASS elevated parent launched and contacted ordinary worker":"PASS ordinary worker handshake (no input injected)");
-    }
-
-    private static Process OpenElevatedWorker(string args)
-    {
-        using var handle=DragSourceAccess.Launch(Environment.ProcessPath!,args,out uint pid);
-        return Process.GetProcessById((int)pid);
+        if(DragSourceAccess.Elevated)
+        {
+            int scoped=0;
+            DragSourceAccess.WithDesktopFileAccess(()=>scoped=DragSourceAccess.CurrentIntegrityLevel());
+            if(scoped!=0x2000||DragSourceAccess.CurrentIntegrityLevel()<0x3000)
+                throw new UnauthorizedAccessException("Source file scope did not switch from high to medium and back");
+            using var pipe=await DesktopDragCapture.ConnectDesktopWorkerAsync(nonce,args,ct);
+            await MustReject(pipe,ct,"拖放已取消或光标已离开桌面。");
+            Console.WriteLine("PASS elevated parent validated a medium worker; file access switches to medium and back");
+        }
+        else
+        {
+            using var worker=Process.Start(new ProcessStartInfo(Environment.ProcessPath!,args){UseShellExecute=false,CreateNoWindow=true})!;
+            using var pipe=new NamedPipeClientStream(".",$"NekoBridge-DesktopDrag-{nonce:N}",PipeDirection.InOut,PipeOptions.Asynchronous,TokenImpersonationLevel.Anonymous);
+            await pipe.ConnectAsync(ct);
+            await MustReject(pipe,ct,"拖放已取消或光标已离开桌面。");
+            await worker.WaitForExitAsync(ct);
+            if(worker.ExitCode!=1)throw new IOException("Worker did not reject invalid pointer normally");
+            Console.WriteLine("PASS ordinary worker handshake (no input injected)");
+        }
     }
 
     private static async Task MustReject(Stream wire,CancellationToken ct,string? message=null)

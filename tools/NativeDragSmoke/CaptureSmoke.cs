@@ -11,7 +11,14 @@ using NekoBridge.Windows.Input;
 internal static class CaptureSmoke
 {
     [DllImport("user32.dll")] static extern nint WindowFromPoint(NativeMethods.Point point);
-    internal static Task Check(NativeDragBridge bridge,string file,bool edge=false)
+    internal static Task Check(NativeDragBridge bridge,string file,bool edge=false) =>
+        Run(file,edge,async(position,ct)=>
+        {
+            var paths=await bridge.CaptureAtEdgeAsync(position.X,position.Y,ct);
+            if(paths.Count!=1||paths[0]!=file)throw new IOException("Captured wrong file");
+        });
+
+    internal static Task Run(string file,bool edge,Func<NativeMethods.Point,CancellationToken,Task> captureFile,bool shellData=false)
     {
         var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread=new Thread(()=>
@@ -19,12 +26,17 @@ internal static class CaptureSmoke
             try
             {
                 var screen=Forms.Screen.PrimaryScreen!.Bounds;
-                var cursor=new NativeMethods.Point{X=screen.Left+screen.Width/2,Y=edge?screen.Top+2:screen.Top+screen.Height/2};
+                var cursor=new NativeMethods.Point{X=screen.Left+screen.Width/2,Y=screen.Top+screen.Height/2};
                 using var window=new Forms.Form{FormBorderStyle=Forms.FormBorderStyle.None,ShowInTaskbar=false,TopMost=true,StartPosition=Forms.FormStartPosition.Manual,Bounds=new Rectangle(cursor.X-24,cursor.Y-24,48,48)};
+                int pressed=0;
+                void ReleaseButton()
+                {
+                    if(Interlocked.Exchange(ref pressed,0)!=0)NativeMethods.InjectMouse(0,0,4);
+                }
                 using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 using var cleanup=timeout.Token.Register(()=>
                 {
-                    NativeMethods.InjectMouse(0,0,4);
+                    ReleaseButton();
                     done.TrySetException(new TimeoutException("Source helper never completed native capture"));
                     try{window.BeginInvoke(new Action(window.Close));}catch(InvalidOperationException){}
                 });
@@ -39,41 +51,57 @@ internal static class CaptureSmoke
                         try
                         {
                             NativeMethods.GetCursorPos(out var position);
-                            var paths=await bridge.CaptureAtEdgeAsync(position.X,position.Y,timeout.Token);
-                            if(paths.Count!=1||paths[0]!=file)throw new IOException("Captured wrong file");
+                            await captureFile(position,timeout.Token);
                         }
-                        finally{Interlocked.Exchange(ref cancel,1);NativeMethods.InjectMouse(0,0,4);}
+                        finally{Interlocked.Exchange(ref cancel,1);ReleaseButton();}
                     });
                 };
                 window.QueryContinueDrag+=(_,e)=>{if(Volatile.Read(ref cancel)!=0||timeout.IsCancellationRequested)e.Action=Forms.DragAction.Cancel;};
-                window.MouseDown+=(_,args)=>
+                window.MouseDown+=(sender,args)=>
                 {
                     if(args.Button!=Forms.MouseButtons.Left)return;
                     try
                     {
-                        var data=new Forms.DataObject();data.SetData(Forms.DataFormats.FileDrop,new[]{file});
-                        timer.Start();
-                        // OLE's initial input wait needs a real coordinate change, not a posted message.
-                        using var move=new System.Threading.Timer(_=>NativeMethods.MoveCursor(cursor.X+2,cursor.Y),null,100,Timeout.Infinite);
-                        window.DoDragDrop(data,Forms.DragDropEffects.Copy);
+                        var shell=shellData?ShellDrop.OpenFileData(file):null;
+                        try
+                        {
+                            timer.Start();
+                            // OLE's initial input wait needs a real coordinate change, not a posted message.
+                            using var move=new System.Threading.Timer(_=>NativeMethods.MoveCursor(cursor.X+2,edge?screen.Top+2:cursor.Y),null,75,Timeout.Infinite);
+                            if(shell!=null)
+                                Marshal.ThrowExceptionForHR(OleNative.DoDragDrop(shell,new CancelOnlySource(()=>Volatile.Read(ref cancel)!=0||timeout.IsCancellationRequested),1,out _));
+                            else
+                            {
+                                var data=new Forms.DataObject();data.SetData(Forms.DataFormats.FileDrop,new[]{file});
+                                window.DoDragDrop(data,Forms.DragDropEffects.Copy);
+                            }
+                        }
+                        finally{if(shell!=null)Marshal.ReleaseComObject(shell);}
                         if(capture==null)throw new IOException("Source drag ended before capture");
                         capture.GetAwaiter().GetResult();
                     }
                     catch(Exception ex){done.TrySetException(ex);}
-                    finally{NativeMethods.InjectMouse(0,0,4);window.Close();}
+                    finally{ReleaseButton();window.Close();}
                 };
                 using var click=new Forms.Timer{Interval=100};
                 click.Tick+=(_,_)=>
                 {
                     click.Stop();
+                    if(NativeDragBridge.SystemLeftDown)
+                    {
+                        done.TrySetException(new IOException("Left button was already held; refusing to start smoke drag"));
+                        window.Close();return;
+                    }
+                    NativeMethods.MoveCursor(cursor.X,cursor.Y);
                     NativeMethods.GetCursorPos(out var actual);
                     if(WindowFromPoint(actual)!=window.Handle)
                     {
-                        done.TrySetException(new IOException("Source helper does not own cursor hit-test; refusing click"));window.Close();return;
+                        done.TrySetException(new IOException($"Source helper does not own cursor hit-test at {actual.X},{actual.Y} (expected {cursor.X},{cursor.Y}); refusing click"));window.Close();return;
                     }
+                    Interlocked.Exchange(ref pressed,1);
                     NativeMethods.InjectMouse(0,0,2);
                 };
-                window.Shown+=(_,_)=>{NativeMethods.MoveCursor(cursor.X,cursor.Y);NativeMethods.InjectMouse(0,0,4);click.Start();};
+                window.Shown+=(_,_)=>click.Start();
                 Forms.Application.Run(window);
                 if(!done.Task.IsCompleted)Console.WriteLine(edge?"PASS native FileDrop capture at top parking edge":"PASS native FileDrop capture at screen center");
                 done.TrySetResult();
@@ -81,5 +109,12 @@ internal static class CaptureSmoke
             catch(Exception ex){done.TrySetException(ex);}
         });
         thread.SetApartmentState(ApartmentState.STA);thread.IsBackground=true;thread.Start();return done.Task;
+    }
+
+    [ComVisible(true),ClassInterface(ClassInterfaceType.None)]
+    private sealed class CancelOnlySource(Func<bool> cancelled) : IDropSource
+    {
+        public int QueryContinueDrag(bool escape,uint keys) => escape||cancelled()||(keys&1)==0?OleNative.Cancel:OleNative.Ok;
+        public int GiveFeedback(uint effect) => OleNative.DefaultCursors;
     }
 }

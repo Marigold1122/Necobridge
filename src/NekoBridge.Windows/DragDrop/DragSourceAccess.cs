@@ -68,22 +68,63 @@ internal static class DragSourceAccess
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    internal static SafeProcessHandle Launch(string executable, string arguments, out uint pid)
+    internal static void Launch(string executable, string arguments)
     {
-        using var desktop = OpenDesktopToken();
-        // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY.
-        if (!DuplicateTokenEx(desktop, 0x0B, 0, 2, 1, out var primary))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "无法准备普通权限拖放进程。");
-        using (primary)
+        // Validate the Explorer token, but let Explorer launch the worker in
+        // its own context. CreateProcessWithTokenW can be denied even when the
+        // caller can inspect the desktop token.
+        using var desktopToken = OpenDesktopToken();
+        object? windows = null, desktop = null, view = null, shell = null;
+        try
         {
-            var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = @"winsta0\default" };
-            if (!CreateProcessWithTokenW(primary, 0, executable, new StringBuilder($"\"{executable}\" {arguments}"),
-                0, 0, System.IO.Path.GetDirectoryName(executable), ref startup, out var info))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "无法启动普通权限拖放进程。");
-            CloseHandle(info.Thread);
-            pid = info.Pid;
-            return new SafeProcessHandle(info.Process, ownsHandle: true);
+            var shellWindows = Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"), throwOnError: true)!;
+            windows = Activator.CreateInstance(shellWindows)!;
+            object location = 0, root = Type.Missing;
+            int hwnd = 0;
+            desktop = ((dynamic)windows).FindWindowSW(ref location, ref root, 8, out hwnd, 1); // SWC_DESKTOP | SWFO_NEEDDISPATCH
+            if (desktop == null || GetWindowThreadProcessId(new IntPtr(hwnd), out uint desktopPid) == 0
+                || GetWindowThreadProcessId(GetShellWindow(), out uint shellPid) == 0 || desktopPid != shellPid)
+                throw new InvalidOperationException("无法确认资源管理器桌面身份。");
+            view = ((dynamic)desktop).Document;
+            shell = ((dynamic)view).Application;
+            ((dynamic)shell).ShellExecute(executable, arguments, System.IO.Path.GetDirectoryName(executable), "open", 0);
         }
+        finally
+        {
+            // These automation objects are local to this operation; release one
+            // COM reference each even if multiple properties shared an RCW.
+            Release(shell); Release(view); Release(desktop); Release(windows);
+        }
+        static void Release(object? value)
+        {
+            if (value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value);
+        }
+    }
+
+    internal static void VerifyWorker(uint pid, string executable)
+    {
+        using var process = OpenProcess(0x1000, false, pid);
+        var image = new StringBuilder(32768);
+        int length = image.Capacity;
+        if (process.IsInvalid || !QueryFullProcessImageName(process, 0, image, ref length)
+            || !string.Equals(image.ToString(), executable, StringComparison.OrdinalIgnoreCase)
+            || !OpenProcessToken(process, 0x08, out var token))
+            throw new UnauthorizedAccessException("无法验证拖放辅助进程身份。");
+        using (token)
+        using (var worker = new WindowsIdentity(token.DangerousGetHandle()))
+        using (var current = WindowsIdentity.GetCurrent())
+        {
+            if (worker.User == null || current.User == null || !worker.User.Equals(current.User)
+                || TokenValue(token, TokenSessionId) != TokenValue(current.AccessToken, TokenSessionId)
+                || TokenValue(token, TokenElevation) != 0 || ReadIntegrityLevel(token) != 0x2000)
+                throw new UnauthorizedAccessException("拖放辅助进程不是当前桌面的普通权限进程。");
+        }
+    }
+
+    internal static int CurrentIntegrityLevel()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return ReadIntegrityLevel(identity.AccessToken);
     }
 
     private static int TokenValue(SafeAccessTokenHandle token, int field)
@@ -92,31 +133,18 @@ internal static class DragSourceAccess
         return value;
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct StartupInfo
-    {
-        public int Size;
-        public string? Reserved, Desktop, Title;
-        public int X, Y, Width, Height, XChars, YChars, Fill, Flags;
-        public short Show, ReservedSize;
-        public nint ReservedData, StdIn, StdOut, StdErr;
-    }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ProcessInfo { public nint Process, Thread; public uint Pid, Tid; }
     [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetTokenBuffer(SafeAccessTokenHandle token, int kind, nint value, int size, out int returned);
     [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetTokenValue(SafeAccessTokenHandle token, int kind, out int value, int size, out int returned);
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool DuplicateTokenEx(SafeAccessTokenHandle token, uint access, nint attrs, int level, int type, out SafeAccessTokenHandle result);
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CreateProcessWithTokenW(SafeAccessTokenHandle token, uint logon, string app, StringBuilder command, uint flags, nint env, string? cwd, ref StartupInfo startup, out ProcessInfo process);
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint pid);
     [DllImport("user32.dll")] private static extern nint GetShellWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint pid);
-    [DllImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CloseHandle(nint handle);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)] private static extern bool QueryFullProcessImageName(SafeProcessHandle process,int flags,StringBuilder path,ref int length);
 }

@@ -7,6 +7,20 @@ using NekoBridge.Windows.DragDrop;
 
 internal static class ShellDrop
 {
+    internal static IDataObject OpenFileData(string source)
+    {
+        var iid=typeof(IShellItem).GUID;
+        Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(source,0,in iid,out var item));
+        try
+        {
+            Guid handler=new("B8C0BD9F-ED24-455C-83E6-D5390C4FE8C4"),dataId=typeof(IDataObject).GUID;
+            Marshal.ThrowExceptionForHR(item.BindToHandler(0,in handler,in dataId,out var pointer));
+            try{return (IDataObject)Marshal.GetObjectForIUnknown(pointer);}
+            finally{Marshal.Release(pointer);}
+        }
+        finally{Marshal.ReleaseComObject(item);}
+    }
+
     internal static IDropTarget Open(string destination)
     {
         Directory.CreateDirectory(destination);

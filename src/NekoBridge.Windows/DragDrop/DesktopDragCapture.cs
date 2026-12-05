@@ -29,24 +29,33 @@ internal static class DesktopDragCapture
         ct.ThrowIfCancellationRequested();
         var nonce = Guid.NewGuid();
         string command = FormattableString.Invariant($"{Argument} {nonce:N} {Environment.ProcessId} {x} {y}");
-        using var child = DragSourceAccess.Launch(Environment.ProcessPath!, command, out uint pid);
+        using var pipe = await ConnectDesktopWorkerAsync(nonce, command, ct).ConfigureAwait(false);
+        return await ReadResultAsync(pipe, ct).ConfigureAwait(false);
+    }
+
+    internal static async Task<NamedPipeClientStream> ConnectDesktopWorkerAsync(Guid nonce, string command, CancellationToken ct)
+    {
+        string executable = Environment.ProcessPath!;
+        var launched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sta = new Thread(() =>
+        {
+            try { ct.ThrowIfCancellationRequested(); DragSourceAccess.Launch(executable,command); launched.TrySetResult(); }
+            catch (Exception ex) { launched.TrySetException(ex); }
+        }) { IsBackground = true, Name = "NekoBridge Explorer launcher" };
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        await launched.Task.WaitAsync(ct).ConfigureAwait(false);
+        var pipe = new NamedPipeClientStream(".", PipeName(nonce), PipeDirection.InOut,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous);
         try
         {
-            // The ordinary process owns the pipe. It must never receive an
-            // impersonation-capable administrator handle through this connection.
-            using var pipe = new NamedPipeClientStream(".", PipeName(nonce), PipeDirection.In,
-                PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous);
             await pipe.ConnectAsync(ct).ConfigureAwait(false);
-            if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint server) || server != pid)
-                throw new IOException("拖放辅助进程连接校验失败。");
-            return await ReadResultAsync(pipe, ct).ConfigureAwait(false);
+            if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint server))
+                throw new IOException("无法取得拖放辅助进程标识。");
+            DragSourceAccess.VerifyWorker(server, executable);
+            return pipe;
         }
-        finally
-        {
-            // This handle is from CreateProcessWithTokenW; never look up/kill a
-            // reused PID. A stuck OLE widget cannot outlive the drag attempt.
-            if (WaitForSingleObject(child, 0) == 0x102) TerminateProcess(child, 0);
-        }
+        catch { pipe.Dispose(); throw; }
     }
 
     internal static int RunWorker(string[] args)
@@ -64,7 +73,7 @@ internal static class DesktopDragCapture
             var security = new PipeSecurity();
             security.SetAccessRuleProtection(true, false);
             security.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.FullControl, AccessControlType.Allow));
-            using var pipe = NamedPipeServerStreamAcl.Create(PipeName(nonce), PipeDirection.Out, 1, PipeTransmissionMode.Byte,
+            using var pipe = NamedPipeServerStreamAcl.Create(PipeName(nonce), PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous, 4096, 4096, security);
             pipe.WaitForConnectionAsync(deadline.Token).GetAwaiter().GetResult();
             if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint client) || client != parent) return 2;
@@ -86,9 +95,12 @@ internal static class DesktopDragCapture
                 using var pump = new ApplicationContext();
                 using var timer = new System.Windows.Forms.Timer { Interval = 15 };
                 using var captureTimeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(2800));
+                // The parent sends no bytes. EOF (or a broken pipe) ends the
+                // capture instead of leaving a window over the desktop.
+                var disconnect = WaitForDisconnectAsync(pipe, captureTimeout.Token);
                 timer.Tick += (_, _) =>
                 {
-                    if (capture.Files.IsCompleted || captureTimeout.IsCancellationRequested || deadline.IsCancellationRequested
+                    if (capture.Files.IsCompleted || captureTimeout.IsCancellationRequested || deadline.IsCancellationRequested || disconnect.IsCompleted
                         || !NativeDragBridge.SystemLeftDown) pump.ExitThread();
                 };
                 capture.ShowAt(x, y);
@@ -109,6 +121,13 @@ internal static class DesktopDragCapture
             DragDiagnostics.Failure("desktop-drag-worker", ex);
             return 2;
         }
+    }
+
+    private static async Task WaitForDisconnectAsync(Stream pipe, CancellationToken ct)
+    {
+        try { await pipe.ReadAsync(new byte[1], ct).ConfigureAwait(false); }
+        catch (IOException) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
     internal static async Task<IReadOnlyList<string>> ReadResultAsync(Stream pipe, CancellationToken ct)
@@ -144,6 +163,4 @@ internal static class DesktopDragCapture
     private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
-    [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(SafeProcessHandle process, uint timeout);
-    [DllImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool TerminateProcess(SafeProcessHandle process, uint code);
 }

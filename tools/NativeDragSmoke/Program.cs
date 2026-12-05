@@ -17,6 +17,16 @@ internal static class Program
     [STAThread] static int Main(string[] args)
     {
         if (args.Length>0&&args[0]==DesktopDragCapture.Argument) return DesktopDragCapture.RunWorker(args);
+        if (args.Length==2&&args[0]==ElevatedDragSmoke.FixtureArgument)
+            return ElevatedDragSmoke.RunFixture(args[1]);
+        if (Array.IndexOf(args,"--elevated-drag-only")>=0)
+        {
+            string testRoot=Path.Combine(Path.GetTempPath(),"NekoBridge-ElevatedDrag-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(testRoot);
+            try { Run(testRoot,shellOnly:true,receiverOnly:false,elevatedDrag:true).GetAwaiter().GetResult(); return 0; }
+            catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
+            finally { Directory.Delete(testRoot,true); }
+        }
         if (Array.IndexOf(args,"--desktop-drag-protocol-only")>=0)
         {
             try { DesktopDragCaptureSmoke.Check().GetAwaiter().GetResult(); return 0; }
@@ -65,7 +75,7 @@ internal static class Program
         }
         finally{Directory.Delete(root,true);}
     }
-    static async Task Run(string root,bool shellOnly,bool receiverOnly)
+    static async Task Run(string root,bool shellOnly,bool receiverOnly,bool elevatedDrag=false)
     {
         using var certA=Identity("NativeSmoke-A");using var certB=Identity("NativeSmoke-B");
         var sa=new AppSettings{DeviceName="A",Port=Port()};var sb=new AppSettings{DeviceName="B",Port=Port()};
@@ -75,10 +85,16 @@ internal static class Program
         await a.ConnectAsync($"127.0.0.1:{sb.Port}",b.PairingKey,deadline.Token);
         string source=Path.Combine(root,"sample.txt");byte[] bytes=System.Text.Encoding.UTF8.GetBytes("native virtual file smoke\n");File.WriteAllBytes(source,bytes);
         int sourceAccessCalls=0;
-        var offer=b.CreateOffer(a.LocalId,new[]{source},action=>
+        IReadOnlyList<string> captured=elevatedDrag ? await ElevatedDragSmoke.Capture(root,source,b) : new[]{source};
+        var offer=b.CreateOffer(a.LocalId,captured,action=>
         {
             Interlocked.Increment(ref sourceAccessCalls);
-            action();
+            if(elevatedDrag)DragSourceAccess.WithDesktopFileAccess(()=>
+            {
+                if(DragSourceAccess.CurrentIntegrityLevel()!=0x2000)throw new UnauthorizedAccessException("File access was not medium integrity");
+                action();
+            });
+            else action();
         });
         if(sourceAccessCalls!=1)throw new IOException("Manifest did not use the source access scope");
         using var cache=new RemoteFileCache(a,b.LocalId,offer.Id,Console.WriteLine);
