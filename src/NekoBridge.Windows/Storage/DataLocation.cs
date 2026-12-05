@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text.Json;
 using Microsoft.Win32;
 
 namespace NekoBridge.Storage;
@@ -9,6 +10,7 @@ internal static class DataLocation
 {
     internal const string RegistryPath=@"Software\NekoBridge";
     internal const string InstanceMutex=@"Local\NekoBridge-desktop";
+    internal const string StartupArgument="--startup";
     internal const string StartupElevationArgument="--request-startup-elevation";
     internal static string LegacyDirectory=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NekoBridge");
     internal static string DefaultInstallDirectory=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","NekoBridge");
@@ -33,8 +35,25 @@ internal static class DataLocation
         return full;
     }
     internal static bool Same(string a,string b)=>Normalize(a).Equals(Normalize(b),StringComparison.OrdinalIgnoreCase);
-    internal static string? StartupCommand(string executable,bool enabled,bool elevated)
-        => enabled?$"\"{executable}\" --background{(elevated?" "+StartupElevationArgument:"")}":null;
+    internal static bool IsStartupInvocation(string[] args)
+        => args.Length>0&&(args[0]==StartupArgument
+            ||(args.Length>=2&&args[0]=="--background"&&args[1]==StartupElevationArgument));
+    internal static string? StartupCommand(string executable,bool enabled)
+        => enabled?$"\"{executable}\" {StartupArgument}":null;
+    internal static (bool Enabled,bool Administrator) ReadStartupPreferences(string directory)
+    {
+        string file=Path.Combine(directory,"settings.json");
+        if(!File.Exists(file))return default;
+        using var json=JsonDocument.Parse(File.ReadAllText(file));
+        var root=json.RootElement;
+        bool enabled=root.TryGetProperty("StartWithWindows",out var start)&&start.GetBoolean();
+        return (enabled,enabled&&root.TryGetProperty("StartWithWindowsAsAdministrator",out var admin)&&admin.GetBoolean());
+    }
+    internal static void SyncStartupCommand(string executable,bool enabled)
+    {
+        var expected=StartupCommand(executable,enabled);
+        if(!string.Equals(ReadStartupCommand(),expected,StringComparison.Ordinal))SetStartupCommand(expected);
+    }
     internal static void SetStartupCommand(string? command)
     {
         using var key=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");

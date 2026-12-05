@@ -153,7 +153,25 @@ public partial class MainWindow : Window
         _=CheckUpdatesAsync();
         Loaded+=(_,_)=>{NavConn.IsChecked=true;Nav_Checked(NavConn,new RoutedEventArgs());Layout();};
     }
-    internal void InitializeInBackground()=>StartNode();
+    internal void InitializeInBackground(string? startupWarning)
+    {
+        StartNode();
+        if(startupWarning!=null)NotifyStartupWarning(startupWarning);
+    }
+    internal void RepairStartupRegistration()
+    {
+        try{DataLocation.SyncStartupCommand(Environment.ProcessPath!,_state.Settings.StartWithWindows);}
+        catch(Exception ex)
+        {
+            App.LogFailure(ex);
+            NotifyStartupWarning("无法同步 Windows 开机启动项，详情已写入本地日志。");
+        }
+    }
+    private void NotifyStartupWarning(string message)
+    {
+        ShowOperationStatus(message);
+        _tray.ShowBalloonTip(5000,"NekoBridge 开机启动",message,Forms.ToolTipIcon.Warning);
+    }
     private async void StartNode()
     {
         if(_initialized)return;_initialized=true;
@@ -684,7 +702,7 @@ public partial class MainWindow : Window
             bool startup=StartWithWindowsCheck.IsChecked==true;
             bool administrator=StartupAdministratorCheck.IsChecked==true;
             var previousCommand=DataLocation.ReadStartupCommand();
-            DataLocation.SetStartupCommand(DataLocation.StartupCommand(Environment.ProcessPath!,startup,administrator));
+            DataLocation.SetStartupCommand(DataLocation.StartupCommand(Environment.ProcessPath!,startup));
             settings.StartWithWindows=startup;
             settings.StartWithWindowsAsAdministrator=administrator;
             try{_state.Save();}

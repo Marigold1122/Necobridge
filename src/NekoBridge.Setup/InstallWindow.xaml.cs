@@ -3,7 +3,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -104,11 +103,8 @@ public partial class InstallWindow:Window
     }
     private static void RepairStartup(string data,string install)
     {
-        var settings=Path.Combine(data,"settings.json");if(!File.Exists(settings))return;
-        using var json=JsonDocument.Parse(File.ReadAllText(settings));
-        if(!json.RootElement.TryGetProperty("StartWithWindows",out var value)||!value.GetBoolean())return;
-        bool administrator=json.RootElement.TryGetProperty("StartWithWindowsAsAdministrator",out var mode)&&mode.GetBoolean();
-        DataLocation.SetStartupCommand(DataLocation.StartupCommand(Path.Combine(install,"NekoBridge.exe"),true,administrator));
+        var settings=DataLocation.ReadStartupPreferences(data);
+        DataLocation.SyncStartupCommand(Path.Combine(install,"NekoBridge.exe"),settings.Enabled);
     }
     private void LaunchInstalled()
     {
