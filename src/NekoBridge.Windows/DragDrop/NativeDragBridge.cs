@@ -21,7 +21,7 @@ public sealed class NativeDragBridge : IDisposable
     private readonly List<WeakReference<VirtualFileDataObject>> objects = new();
     private readonly List<WeakReference<RemoteFileCache>> caches = new();
     private readonly CancellationTokenSource lifetime = new();
-    private HelperWindow? capture;
+    private SourceDropCapture? capture;
     private DragSession? session;
     private bool disposed;
     private Exception? apartmentFailure;
@@ -76,46 +76,37 @@ public sealed class NativeDragBridge : IDisposable
     }
     public async Task<IReadOnlyList<string>> CaptureAtEdgeAsync(int x, int y, CancellationToken ct)
     {
-        var result = new TaskCompletionSource<IReadOnlyList<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (DragSourceAccess.Elevated)
+            return await DesktopDragCapture.CaptureAsync(x, y, ct).ConfigureAwait(false);
+        SourceDropCapture? pending = null;
         try
         {
             await InvokeAsync(_ =>
             {
                 ct.ThrowIfCancellationRequested();
                 CloseCapture();
-                var helper = new HelperWindow { AllowDrop = true };
-                capture = helper;
-                bool captured = false;
-                helper.DragEnter += (_, args) =>
-                {
-                    args.Effect = DragDropEffects.None;
-                    try
-                    {
-                        if (captured || args.Data == null || !args.Data.GetDataPresent(DataFormats.FileDrop)) return;
-                        if (args.Data.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0) return;
-                        var valid = new List<string>(paths.Length);
-                        foreach (string path in paths)
-                        {
-                            if (!Path.IsPathFullyQualified(path) || (!File.Exists(path) && !Directory.Exists(path)))
-                                throw new IOException("拖放来源包含不可访问的文件路径。");
-                            valid.Add(path);
-                        }
-                        SafeLog("拖放阶段：捕获到文件列表。");
-                        captured = true;
-                        result.TrySetResult(valid.AsReadOnly());
-                    }
-                    catch (Exception ex) { result.TrySetException(ex); }
-                };
-                helper.Location = new Point(x - 3, y - 3); helper.Show();
-                // Force an OLE hit-test even when the pointer is pinned at the edge.
-                NativeMethods.MoveCursor(x, y > SystemInformation.VirtualScreen.Top ? y - 2 : y + 2);
+                pending = capture = new SourceDropCapture();
+                pending.ShowAt(x, y);
             }).ConfigureAwait(false);
-            return await result.Task.WaitAsync(ct).ConfigureAwait(false);
+            var paths = await pending!.Files.WaitAsync(ct).ConfigureAwait(false);
+            SafeLog("拖放阶段：捕获到文件列表。");
+            return paths;
         }
-        finally { await CancelCaptureAsync().ConfigureAwait(false); }
+        finally
+        {
+            // A late cancellation must not close a newer capture window.
+            if (pending != null) await CancelCaptureAsync(pending).ConfigureAwait(false);
+        }
     }
     public void CancelCapture() { _ = CancelCaptureAsync(); }
-    private async Task CancelCaptureAsync() { try { await InvokeAsync(_ => CloseCapture()).ConfigureAwait(false); } catch (Exception ex) { SafeLog("关闭捕获窗口失败：" + ex.Message); } }
+    private async Task CancelCaptureAsync(SourceDropCapture? expected = null)
+    {
+        try
+        {
+            await InvokeAsync(_ => { if (expected == null || ReferenceEquals(capture, expected)) CloseCapture(); },shuttingDown:true).ConfigureAwait(false);
+        }
+        catch (Exception ex) { SafeLog("关闭捕获窗口失败：" + ex.Message); }
+    }
     private void CloseCapture() { capture?.Dispose(); capture = null; }
 
     public async Task BeginRemoteDragAsync(Guid sourcePeer, Guid offerId, TaskCompletionSource prepared, Task commit, TaskCompletionSource started, CancellationToken ct, IReadOnlyList<string>? localPaths = null, Guid? diagnosticId = null)
@@ -138,7 +129,9 @@ public sealed class NativeDragBridge : IDisposable
             VirtualFileDataObject? remoteData = null;
             if (localPaths != null)
             {
-                data = CreateLocalDropData(localPaths);
+                DataObject? local = null;
+                DragSourceAccess.WithDesktopFileAccess(() => local = CreateLocalDropData(localPaths));
+                data = local!;
             }
             else
             {
@@ -388,25 +381,6 @@ public sealed class NativeDragBridge : IDisposable
                 return OleNative.DefaultCursors;
             }
             catch(Exception ex){RecordInputFailure(this,ex);return OleNative.DefaultCursors;}
-        }
-    }
-    private sealed class HelperWindow : Form
-    {
-        internal HelperWindow()
-        {
-            FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false;
-            StartPosition = FormStartPosition.Manual; Size = new Size(8, 8);
-            TopMost = true; Opacity = 0.01;
-        }
-        protected override bool ShowWithoutActivation => true;
-        protected override CreateParams CreateParams
-        {
-            get { CreateParams value = base.CreateParams; value.ExStyle |= 0x08000000 | 0x00000080; return value; }
-        }
-        protected override void WndProc(ref Message message)
-        {
-            if (message.Msg == 0x21) { message.Result = new IntPtr(3); return; } // MA_NOACTIVATE
-            base.WndProc(ref message);
         }
     }
 }

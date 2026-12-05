@@ -8,25 +8,28 @@ namespace NekoBridge.Core;
 public sealed partial class BridgeNode
 {
     private sealed record SourceFile(string Path, long Length, DateTime Modified, DateTime Created);
-    private sealed record LocalOffer(Guid Recipient, FileOffer Manifest, DateTime Expires, Dictionary<int, SourceFile> Sources, Guid SourcePeer = default, Guid SourceOffer = default)
+    private sealed record LocalOffer(Guid Recipient, FileOffer Manifest, DateTime Expires, Dictionary<int, SourceFile> Sources, Guid SourcePeer = default, Guid SourceOffer = default, Action<Action>? WithSourceAccess = null)
     {
         internal CancellationTokenSource Stop {get;}=new();
     }
     private readonly Dictionary<Guid, LocalOffer> offers = [];
-    public FileOffer CreateOffer(Guid recipientId, IReadOnlyList<string> paths)
+    public FileOffer CreateOffer(Guid recipientId, IReadOnlyList<string> paths, Action<Action>? withSourceAccess = null)
     {
         _ = PeerToken(recipientId);
         if (paths.Count is < 1 or > 10000) throw new ArgumentException("一次最多提供 10000 个项目。", nameof(paths));
         List<FileEntry> entries = []; Dictionary<int, SourceFile> sources = []; long total = 0;
-        foreach (string path in paths)
+        WithSourceAccess(withSourceAccess, () =>
         {
-            string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-            Add(full, Path.GetFileName(full));
-        }
+            foreach (string path in paths)
+            {
+                string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+                Add(full, Path.GetFileName(full));
+            }
+        });
         var manifest = new FileOffer { Id = Guid.NewGuid(), Entries = entries, TotalBytes = total, ItemCount = paths.Count, DisplayName = paths.Count == 1 ? entries[0].RelativePath : $"{paths.Count} 个项目" };
         ValidateOffer(manifest);
         if (JsonSerializer.SerializeToUtf8Bytes(new WireMessage { Type = "offer", Offer = manifest }, Wire.Json).Length > Wire.MaxFrame) throw new IOException("文件清单超过协议大小限制。");
-        RegisterOffer(new(recipientId, manifest, DateTime.UtcNow.AddHours(1), sources));
+        RegisterOffer(new(recipientId, manifest, DateTime.UtcNow.AddHours(1), sources, WithSourceAccess: withSourceAccess));
         return CloneOffer(manifest);
         void Add(string full, string relative)
         {
@@ -45,6 +48,12 @@ public sealed partial class BridgeNode
             entries.Add(new FileEntry { Index = index, RelativePath = relative.Replace('\\', '/'), Length = length, IsDirectory = directory });
             if (directory) foreach (string child in Directory.EnumerateFileSystemEntries(full)) Add(child, relative + "/" + Path.GetFileName(child));
         }
+    }
+    // Only path-based operations run in the caller-provided access context.
+    // The opened handle keeps that access when streamed on the TLS connection.
+    private static void WithSourceAccess(Action<Action>? scope, Action action)
+    {
+        if (scope == null) action(); else scope(action);
     }
     public FileOffer CreateRelayOffer(Guid recipientId, Guid sourcePeerId, FileOffer sourceOffer)
     {
@@ -137,10 +146,20 @@ public sealed partial class BridgeNode
         if (offer.SourcePeer != Guid.Empty) source = await OpenRemoteFileAsync(offer.SourcePeer, offer.SourceOffer, entry.Index, timeout.Token).ConfigureAwait(false);
         else
         {
-            original = offer.Sources[entry.Index]; ValidateSource(original);
-            var file = new FileStream(original.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            try { ValidateSource(original); source = file; }
-            catch { file.Dispose(); throw; }
+            var local = offer.Sources[entry.Index];
+            original = local;
+            FileStream? opened = null;
+            try
+            {
+                WithSourceAccess(offer.WithSourceAccess, () =>
+                {
+                    ValidateSource(local);
+                    opened = new FileStream(local.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    ValidateSource(local);
+                });
+                source = opened ?? throw new IOException("未取得来源文件读取权限。");
+            }
+            catch { opened?.Dispose(); throw; }
         }
         await using (source)
         {
@@ -163,7 +182,7 @@ public sealed partial class BridgeNode
                 // Reading once more verifies relay completion, and detects source growth.
                 timeout.CancelAfter(TimeSpan.FromSeconds(30));
                 if (await source.ReadAsync(buffer.AsMemory(0, 1), timeout.Token) != 0) throw new IOException("来源文件大小已变化。");
-                if (original != null) ValidateSource(original);
+                if (original != null) WithSourceAccess(offer.WithSourceAccess, () => ValidateSource(original));
                 timeout.Token.ThrowIfCancellationRequested();
                 await Wire.WriteAsync(stream, new WireMessage { Type = "complete", Length = sent }, timeout.Token).ConfigureAwait(false);
                 timeout.CancelAfter(TimeSpan.FromSeconds(30));

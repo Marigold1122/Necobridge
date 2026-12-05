@@ -16,6 +16,12 @@ internal static class Program
 {
     [STAThread] static int Main(string[] args)
     {
+        if (args.Length>0&&args[0]==DesktopDragCapture.Argument) return DesktopDragCapture.RunWorker(args);
+        if (Array.IndexOf(args,"--desktop-drag-protocol-only")>=0)
+        {
+            try { DesktopDragCaptureSmoke.Check().GetAwaiter().GetResult(); return 0; }
+            catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
         if (Array.IndexOf(args,"--local-data-only")>=0) return CheckLocalData();
         if (Array.IndexOf(args,"--handoff-input-only")>=0)
         {
@@ -68,12 +74,19 @@ internal static class Program
         await a.StartAsync(deadline.Token);await b.StartAsync(deadline.Token);b.PairingEnabled=true;
         await a.ConnectAsync($"127.0.0.1:{sb.Port}",b.PairingKey,deadline.Token);
         string source=Path.Combine(root,"sample.txt");byte[] bytes=System.Text.Encoding.UTF8.GetBytes("native virtual file smoke\n");File.WriteAllBytes(source,bytes);
-        var offer=b.CreateOffer(a.LocalId,new[]{source});
+        int sourceAccessCalls=0;
+        var offer=b.CreateOffer(a.LocalId,new[]{source},action=>
+        {
+            Interlocked.Increment(ref sourceAccessCalls);
+            action();
+        });
+        if(sourceAccessCalls!=1)throw new IOException("Manifest did not use the source access scope");
         using var cache=new RemoteFileCache(a,b.LocalId,offer.Id,Console.WriteLine);
         var data=new VirtualFileDataObject(offer,cache,Console.WriteLine);
         var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread=new Thread(()=>{try{CheckNative(data,bytes,root);done.SetResult();}catch(Exception ex){done.SetException(ex);}});
         thread.SetApartmentState(ApartmentState.STA);thread.Start();await done.Task.WaitAsync(deadline.Token);
+        if(Volatile.Read(ref sourceAccessCalls)<3)throw new IOException("Stream open or final validation bypassed the source access scope");
         if(!File.Exists(source)||!Convert.ToHexString(File.ReadAllBytes(source)).Equals(Convert.ToHexString(bytes)))throw new Exception("Source changed");
         string folder=Path.Combine(root,"tree");Directory.CreateDirectory(Path.Combine(folder,"nested"));Directory.CreateDirectory(Path.Combine(folder,"empty"));
         File.WriteAllBytes(Path.Combine(folder,"nested","payload.txt"),bytes);

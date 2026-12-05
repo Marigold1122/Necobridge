@@ -413,13 +413,30 @@ public partial class MainWindow : Window
         }
         finally{_dragReplies.Remove(key);}
     }
-    private async Task<IReadOnlyList<string>> CaptureSource(CancellationToken ct)
+    private async Task<IReadOnlyList<string>> CaptureSource(Guid session,CancellationToken ct)
     {
-        if(!NativeDragBridge.SystemLeftDown||!NativeMethods.GetCursorPos(out var point))throw new IOException("源端未检测到按住的左键。");
+        if(!NativeDragBridge.SystemLeftDown||!NativeMethods.GetCursorPos(out var point))
+        {
+            DragDiagnostics.Stage(session,"local-source-no-held-pointer");
+            throw new IOException("源端未检测到按住的左键。");
+        }
+        bool elevated=DragSourceAccess.Elevated;
+        DragDiagnostics.Stage(session,$"local-source-capture-begin elevated={elevated}");
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(2));
-        try{return await _drag.CaptureAtEdgeAsync(point.X,point.Y,timeout.Token);}
-        catch(OperationCanceledException) when(!ct.IsCancellationRequested){throw new IOException("未捕获到文件，请从桌面或资源管理器重新拖动。");}
+        timeout.CancelAfter(elevated?TimeSpan.FromSeconds(4):TimeSpan.FromSeconds(2));
+        try
+        {
+            var paths=await _drag.CaptureAtEdgeAsync(point.X,point.Y,timeout.Token);
+            DragDiagnostics.Stage(session,"local-source-capture-ok");
+            return paths;
+        }
+        catch(OperationCanceledException) when(!ct.IsCancellationRequested)
+        {
+            DragDiagnostics.Stage(session,"local-source-capture-timeout");
+            throw new IOException(elevated
+                ? "普通权限拖放辅助进程未能完成捕获，请重试。"
+                : "未捕获到文件，请从桌面或资源管理器重新拖动。");
+        }
     }
     private async void CrossEdge(Guid from,Guid to,int x,int y,bool left)
     {
@@ -444,7 +461,7 @@ public partial class MainWindow : Window
             if(fresh)
             {
                 source=from;
-                if(from==_node.LocalId)paths=await CaptureSource(ct);
+                if(from==_node.LocalId)paths=await CaptureSource(id,ct);
                 else
                 {
                     capture=Guid.NewGuid();
@@ -462,7 +479,7 @@ public partial class MainWindow : Window
             {
                 bool returning=to==source;
                 if(!returning&&!_dragOffers.TryGetValue(to,out offer))
-                    offer=paths!=null?await Task.Run(()=>_node.CreateOffer(to,paths),ct):_node.CreateRelayOffer(to,source,await _node.GetOfferAsync(source,sourceOffer,ct));
+                    offer=paths!=null?await Task.Run(()=>_node.CreateOffer(to,paths,DragSourceAccess.WithDesktopFileAccess),ct):_node.CreateRelayOffer(to,source,await _node.GetOfferAsync(source,sourceOffer,ct));
                 Held();preparing=true;
                 await RequestDrag(to,id,"dragready",()=>_router.SendOrdered(to,new ControlMessage{Kind=returning?"prepare-source3":"prepare2",Id=id,Payload=(returning?sourceOffer:offer!.Id).ToString()}),ct);
             }
@@ -537,8 +554,8 @@ public partial class MainWindow : Window
         FileOffer? offer=null;
         try
         {
-            var paths=await CaptureSource(stop.Token);
-            offer=await Task.Run(()=>_node.CreateOffer(peer,paths),stop.Token);
+            var paths=await CaptureSource(request.Id,stop.Token);
+            offer=await Task.Run(()=>_node.CreateOffer(peer,paths,DragSourceAccess.WithDesktopFileAccess),stop.Token);
             stop.Token.ThrowIfCancellationRequested();
             if(_sourceCapture!=(peer,request.Id,Guid.Empty)||_router.OwnerId!=peer||!NativeDragBridge.SystemLeftDown)throw new OperationCanceledException();
             _sourceCapture=(peer,request.Id,offer.Id);_sourceCapturePaths=paths;

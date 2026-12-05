@@ -14,6 +14,11 @@ public partial class App : Application
     [STAThread]
     public static void Main(string[] args)
     {
+        if(args.Length>0&&args[0]==DragDrop.DesktopDragCapture.Argument)
+        {
+            Environment.ExitCode=DragDrop.DesktopDragCapture.RunWorker(args);
+            return;
+        }
         Velopack.VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
         bool startup=DataLocation.IsStartupInvocation(args);
         bool background=startup||(args.Length>0&&args[0]=="--background");
