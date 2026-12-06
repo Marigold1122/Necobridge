@@ -33,6 +33,11 @@ internal static class Program
             catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
         if (Array.IndexOf(args,"--local-data-only")>=0) return CheckLocalData();
+        if (Array.IndexOf(args,"--same-integrity-source-only")>=0)
+        {
+            try { CheckSameIntegritySource().GetAwaiter().GetResult(); return 0; }
+            catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
         if (Array.IndexOf(args,"--handoff-input-only")>=0)
         {
             try{CheckHandoffInput().GetAwaiter().GetResult();return 0;}
@@ -46,6 +51,31 @@ internal static class Program
         try{Run(root,Array.IndexOf(args,"--shell-only")>=0,Array.IndexOf(args,"--receiver-only")>=0).GetAwaiter().GetResult();Console.WriteLine("NATIVE DATA OBJECT SMOKE PASSED");return 0;}
         catch(Exception ex){Console.Error.WriteLine(ex.ToString());return 1;}
         finally{if(restoreCursor){NekoBridge.Windows.Input.NativeMethods.InjectMouse(0,0,4);NekoBridge.Windows.Input.NativeMethods.MoveCursor(originalCursor.X,originalCursor.Y);}Directory.Delete(root,true);}
+    }
+    static async Task CheckSameIntegritySource()
+    {
+        if(!DragSourceAccess.Elevated||NativeDragBridge.SystemLeftDown)
+            throw new InvalidOperationException("Run on a high-integrity desktop with the mouse idle");
+        using var cert=Identity("SameIntegrityCapture");
+        await using var node=new BridgeNode(new AppSettings(),cert,()=>{});
+        using var bridge=new NativeDragBridge(node,Console.WriteLine);
+        string file=Path.GetTempFileName();
+        NekoBridge.Windows.Input.NativeMethods.GetCursorPos(out var original);
+        try
+        {
+            await CaptureSmoke.Run(file,true,async(point,ct)=>
+            {
+                var paths=await bridge.CaptureAtEdgeAsync(point.X,point.Y,ct);
+                if(paths.Count!=1||paths[0]!=file)throw new IOException("Captured wrong file");
+                DragSourceAccess.WithDesktopFileAccess(()=>{using var stream=File.OpenRead(paths[0]);});
+            },shellData:true).WaitAsync(TimeSpan.FromSeconds(8));
+            Console.WriteLine("PASS elevated desktop Shell capture and source file access");
+        }
+        finally
+        {
+            NekoBridge.Windows.Input.NativeMethods.SetCursorPos(original.X,original.Y);
+            File.Delete(file);
+        }
     }
     static async Task CheckHandoffInput()
     {
@@ -107,15 +137,32 @@ internal static class Program
         string folder=Path.Combine(root,"tree");Directory.CreateDirectory(Path.Combine(folder,"nested"));Directory.CreateDirectory(Path.Combine(folder,"empty"));
         File.WriteAllBytes(Path.Combine(folder,"nested","payload.txt"),bytes);
         string zero=Path.Combine(root,"zero.txt");File.WriteAllBytes(zero,Array.Empty<byte>());
-        var directoryOffer=b.CreateOffer(a.LocalId,new[]{folder,zero});
+        var directoryOffer=b.CreateOffer(a.LocalId,new[]{folder,zero},DragSourceAccess.WithDesktopFileAccess);
         using var directoryCache=new RemoteFileCache(a,b.LocalId,directoryOffer.Id,Console.WriteLine);
         var directoryData=new VirtualFileDataObject(directoryOffer,directoryCache,Console.WriteLine);
         var expectedTree=new Dictionary<string,byte[]?>{{"tree",null},{"tree/nested",null},{"tree/empty",null},{"tree/nested/payload.txt",bytes},{"zero.txt",Array.Empty<byte>()}};
+        var reverseOffer=a.CreateOffer(b.LocalId,new[]{folder,zero},DragSourceAccess.WithDesktopFileAccess);
+        using var reverseCache=new RemoteFileCache(b,a.LocalId,reverseOffer.Id,Console.WriteLine);
+        var reverseData=new VirtualFileDataObject(reverseOffer,reverseCache,Console.WriteLine);
         var directoryDone=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var directoryThread=new Thread(()=>{try{Marshal.ThrowExceptionForHR(OleNative.OleInitialize(0));try{ShellDrop.Check(directoryData,Path.Combine(root,"shell-tree-target"),expectedTree);}finally{OleNative.OleUninitialize();}directoryDone.TrySetResult();}catch(Exception ex){directoryDone.TrySetException(ex);}}){IsBackground=true};
+        var directoryThread=new Thread(()=>
+        {
+            try
+            {
+                Marshal.ThrowExceptionForHR(OleNative.OleInitialize(0));
+                try
+                {
+                    ShellDrop.Check(directoryData,Path.Combine(root,"shell-tree-target"),expectedTree);
+                    ShellDrop.Check(reverseData,Path.Combine(root,"shell-tree-reverse-target"),expectedTree);
+                }
+                finally{OleNative.OleUninitialize();}
+                directoryDone.TrySetResult();
+            }
+            catch(Exception ex){directoryDone.TrySetException(ex);}
+        }){IsBackground=true};
         directoryThread.SetApartmentState(ApartmentState.STA);directoryThread.Start();await directoryDone.Task.WaitAsync(deadline.Token);
         if(!File.ReadAllBytes(Path.Combine(folder,"nested","payload.txt")).AsSpan().SequenceEqual(bytes)||!Directory.Exists(Path.Combine(folder,"empty"))||new FileInfo(zero).Length!=0)throw new IOException("Directory source changed");
-        Console.WriteLine("PASS nested directory, empty directory, multi-select and zero-byte file; sources unchanged");
+        Console.WriteLine("PASS paired TLS and Windows Shell copy in both directions; nested and empty directories, multi-select, zero-byte file; sources unchanged");
         if(shellOnly)return;
         using var bridge=new NativeDragBridge(a,Console.WriteLine);
         if(!receiverOnly)

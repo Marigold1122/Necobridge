@@ -92,7 +92,10 @@ internal static class CaptureSmoke
                         done.TrySetException(new IOException("Left button was already held; refusing to start smoke drag"));
                         window.Close();return;
                     }
-                    NativeMethods.MoveCursor(cursor.X,cursor.Y);
+                    if(!NativeMethods.SetCursorPos(cursor.X,cursor.Y))
+                    {
+                        done.TrySetException(new IOException("Unable to position cursor over source fixture"));window.Close();return;
+                    }
                     NativeMethods.GetCursorPos(out var actual);
                     if(WindowFromPoint(actual)!=window.Handle)
                     {

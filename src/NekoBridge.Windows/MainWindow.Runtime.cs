@@ -433,9 +433,7 @@ public partial class MainWindow : Window
         catch(OperationCanceledException) when(!ct.IsCancellationRequested)
         {
             DragDiagnostics.Stage(session,"local-source-capture-timeout");
-            throw new IOException(elevated
-                ? "普通权限拖放辅助进程未能完成捕获，请重试。"
-                : "未捕获到文件，请从桌面或资源管理器重新拖动。");
+            throw new IOException("未捕获到文件，请从桌面或资源管理器重新拖动。");
         }
     }
     private async void CrossEdge(Guid from,Guid to,int x,int y,bool left)

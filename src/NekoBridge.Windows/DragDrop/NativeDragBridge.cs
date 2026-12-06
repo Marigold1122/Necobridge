@@ -76,7 +76,7 @@ public sealed class NativeDragBridge : IDisposable
     }
     public async Task<IReadOnlyList<string>> CaptureAtEdgeAsync(int x, int y, CancellationToken ct)
     {
-        if (DragSourceAccess.Elevated)
+        if (DragSourceAccess.RequiresDesktopWorker())
             return await DesktopDragCapture.CaptureAsync(x, y, ct).ConfigureAwait(false);
         SourceDropCapture? pending = null;
         try

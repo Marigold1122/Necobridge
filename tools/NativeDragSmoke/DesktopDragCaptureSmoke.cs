@@ -36,10 +36,17 @@ internal static class DesktopDragCaptureSmoke
         var args=FormattableString.Invariant($"{DesktopDragCapture.Argument} {nonce:N} {Environment.ProcessId} {int.MaxValue} {int.MaxValue}");
         if(DragSourceAccess.Elevated)
         {
+            bool requiresWorker=DragSourceAccess.RequiresDesktopWorker();
+            int parent=DragSourceAccess.CurrentIntegrityLevel();
             int scoped=0;
             DragSourceAccess.WithDesktopFileAccess(()=>scoped=DragSourceAccess.CurrentIntegrityLevel());
-            if(scoped!=0x2000||DragSourceAccess.CurrentIntegrityLevel()<0x3000)
-                throw new UnauthorizedAccessException("Source file scope did not switch from high to medium and back");
+            if(scoped!=(requiresWorker?0x2000:parent)||DragSourceAccess.CurrentIntegrityLevel()!=parent)
+                throw new UnauthorizedAccessException("Source file scope did not match the desktop or restore the parent token");
+            if(!requiresWorker)
+            {
+                Console.WriteLine("PASS same-integrity desktop file scope; no worker needed");
+                return;
+            }
             using var pipe=await DesktopDragCapture.ConnectDesktopWorkerAsync(nonce,args,ct);
             await MustReject(pipe,ct,"拖放已取消或光标已离开桌面。");
             Console.WriteLine("PASS elevated parent validated a medium worker; file access switches to medium and back");

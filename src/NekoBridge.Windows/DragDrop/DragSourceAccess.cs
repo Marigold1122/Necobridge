@@ -12,6 +12,13 @@ internal static class DragSourceAccess
     private const int TokenElevation = 20, TokenSessionId = 12, TokenIntegrityLevel = 25;
     internal static readonly bool Elevated = ReadElevation();
 
+    internal static bool RequiresDesktopWorker()
+    {
+        if (!Elevated) return false;
+        using var desktop = OpenDesktopToken(out bool requiresWorker);
+        return requiresWorker;
+    }
+
     private static bool ReadElevation()
     {
         using var identity = WindowsIdentity.GetCurrent();
@@ -21,7 +28,7 @@ internal static class DragSourceAccess
     internal static void WithDesktopFileAccess(Action action)
     {
         if (!Elevated) { action(); return; }
-        using var desktop = OpenDesktopToken();
+        using var desktop = OpenDesktopToken(out _);
         // TOKEN_QUERY | TOKEN_IMPERSONATE; use a SecurityImpersonation token
         // for access checks, not the shell process's primary token directly.
         if (!DuplicateTokenEx(desktop, 0x0C, 0, 2, 2, out var token))
@@ -29,7 +36,7 @@ internal static class DragSourceAccess
         using (token) WindowsIdentity.RunImpersonated(token, action);
     }
 
-    private static SafeAccessTokenHandle OpenDesktopToken()
+    private static SafeAccessTokenHandle OpenDesktopToken(out bool requiresWorker)
     {
         using var current = WindowsIdentity.GetCurrent();
         // Use the existing desktop shell's primary token. TokenLinkedToken may
@@ -43,10 +50,14 @@ internal static class DragSourceAccess
         try
         {
             using var user = new WindowsIdentity(token.DangerousGetHandle());
-            if (user.User == null || current.User == null || !user.User.Equals(current.User) || TokenValue(token, TokenElevation) != 0
-                || TokenValue(token, TokenSessionId) != TokenValue(current.AccessToken, TokenSessionId)
-                || ReadIntegrityLevel(token) != 0x2000)
-                throw new UnauthorizedAccessException("拖放要求同一登录账户的普通权限桌面。");
+            if (user.User == null || current.User == null || !user.User.Equals(current.User)
+                || TokenValue(token, TokenSessionId) != TokenValue(current.AccessToken, TokenSessionId))
+                throw new UnauthorizedAccessException("拖放要求使用同一账户和登录会话的桌面。");
+            bool desktopElevated = TokenValue(token, TokenElevation) != 0;
+            int integrity = ReadIntegrityLevel(token);
+            requiresWorker = !desktopElevated && integrity == 0x2000;
+            if (!requiresWorker && (!desktopElevated || integrity != ReadIntegrityLevel(current.AccessToken)))
+                throw new UnauthorizedAccessException("拖放无法使用当前桌面的权限级别。");
             return token;
         }
         catch { token.Dispose(); throw; }
@@ -73,7 +84,8 @@ internal static class DragSourceAccess
         // Validate the Explorer token, but let Explorer launch the worker in
         // its own context. CreateProcessWithTokenW can be denied even when the
         // caller can inspect the desktop token.
-        using var desktopToken = OpenDesktopToken();
+        using var desktopToken = OpenDesktopToken(out bool requiresWorker);
+        if (!requiresWorker) throw new UnauthorizedAccessException("拖放辅助进程要求普通权限桌面。");
         object? windows = null, desktop = null, view = null, shell = null;
         try
         {
