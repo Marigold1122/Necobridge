@@ -52,6 +52,7 @@ public sealed partial class BridgeNode : IAsyncDisposable
     }
     // Input timer/hook paths must not allocate the complete UI peer snapshot.
     public bool IsConnected(Guid id) { lock(gate) return connections.ContainsKey(id); }
+    public bool SupportsDropOnRelease(Guid id) { lock(gate) return connections.TryGetValue(id,out var connection)&&connection.DropOnRelease; }
     public event Action<string>? Log;
     public event Action? PeersChanged;
     public event Action<Guid, ControlMessage>? MessageReceived;
@@ -193,7 +194,7 @@ public sealed partial class BridgeNode : IAsyncDisposable
             await Wire.WriteAsync(ssl, new WireMessage { Type = "ready" }, timeout.Token).ConfigureAwait(false);
             if (hello.Mode == "control")
             {
-                var connection = new Connection(client, ssl, hello.Device.Id, remoteFp, false);
+                var connection = new Connection(client, ssl, hello.Device.Id, remoteFp, false, hello.Device.DropOnRelease);
                 handedOff = true; await RunControlAsync(connection);
             }
             else
@@ -209,7 +210,7 @@ public sealed partial class BridgeNode : IAsyncDisposable
     {
         var (host, port) = ParseAddress(address);
         var result = await DialAsync(host, port, pairingKey, "control", Guid.Empty, 0, cancellationToken).ConfigureAwait(false);
-        var connection = new Connection(result.Client, result.Stream, result.Device.Id, result.Fingerprint, true);
+        var connection = new Connection(result.Client, result.Stream, result.Device.Id, result.Fingerprint, true, result.Device.DropOnRelease);
         Track(() => RunControlAsync(connection));
         try { await connection.Registered.Task.WaitAsync(cancellationToken).ConfigureAwait(false); }
         catch { connection.Dispose(); throw; }
@@ -330,7 +331,7 @@ public sealed partial class BridgeNode : IAsyncDisposable
     }
     private static void ValidateMessage(ControlMessage message)
     {
-        if (message.Kind is not ("enter" or "leave" or "move" or "button" or "wheel" or "key" or "keepalive" or "yield" or "clipboard" or "capture" or "dragoffer" or "dragready" or "capture2" or "captured2" or "prepare2" or "prepare-source3" or "finish-source3" or "commit2" or "started2" or "release2" or "released2" or "abort2" or "dragcancel" or "manualoffer" or "manualdone" or "layout" or "layout2")) throw new InvalidDataException("未知控制事件。");
+        if (message.Kind is not ("enter" or "leave" or "move" or "button" or "wheel" or "key" or "keepalive" or "yield" or "clipboard" or "capture" or "dragoffer" or "dragready" or "capture2" or "captured2" or "prepare2" or "prepare-source3" or "finish-source3" or "commit2" or "started2" or "release2" or "released2" or "abort2" or "dragcancel" or "manualoffer" or "manualdone" or "layout" or "layout2" or "drop4" or "dropped4" or "finish-source4")) throw new InvalidDataException("未知控制事件。");
         if (message.Text?.Length > 512000 || message.Payload?.Length > 512000) throw new InvalidDataException("控制消息过大。");
     }
     private static void ValidateDevice(DeviceDescriptor d)
@@ -362,9 +363,10 @@ public sealed partial class BridgeNode : IAsyncDisposable
         while (!tasks.IsEmpty) await Task.WhenAll(tasks.Values.ToArray()).ConfigureAwait(false);
         lifetime.Dispose();
     }
-    private sealed class Connection(TcpClient client, SslStream stream, Guid id, string fingerprint, bool outgoing) : IDisposable
+    private sealed class Connection(TcpClient client, SslStream stream, Guid id, string fingerprint, bool outgoing, bool dropOnRelease) : IDisposable
     {
         internal Guid Id => id;
+        internal bool DropOnRelease => dropOnRelease;
         internal string Fingerprint => fingerprint;
         internal bool Outgoing => outgoing;
         internal SslStream Stream => stream;

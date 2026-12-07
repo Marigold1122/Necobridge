@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using NekoBridge.Core;
 using NekoBridge.Windows.DragDrop;
+using NekoBridge.Windows.Input;
 
 internal static class Program
 {
@@ -35,7 +36,13 @@ internal static class Program
         if (Array.IndexOf(args,"--local-data-only")>=0) return CheckLocalData();
         if (Array.IndexOf(args,"--same-integrity-source-only")>=0)
         {
-            try { CheckSameIntegritySource().GetAwaiter().GetResult(); return 0; }
+            try
+            {
+                bool returning=Array.IndexOf(args,"--return-to-source")>=0;
+                CheckSameIntegritySource(returning).GetAwaiter().GetResult();
+                if(returning)CheckSameIntegritySource(true,remoteOrigin:true).GetAwaiter().GetResult();
+                return 0;
+            }
             catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
         if (Array.IndexOf(args,"--handoff-input-only")>=0)
@@ -52,12 +59,27 @@ internal static class Program
         catch(Exception ex){Console.Error.WriteLine(ex.ToString());return 1;}
         finally{if(restoreCursor){NekoBridge.Windows.Input.NativeMethods.InjectMouse(0,0,4);NekoBridge.Windows.Input.NativeMethods.MoveCursor(originalCursor.X,originalCursor.Y);}Directory.Delete(root,true);}
     }
-    static async Task CheckSameIntegritySource()
+    static async Task CheckSameIntegritySource(bool returnToSource,bool remoteOrigin=false)
     {
         if(!DragSourceAccess.Elevated||NativeDragBridge.SystemLeftDown)
             throw new InvalidOperationException("Run on a high-integrity desktop with the mouse idle");
         using var cert=Identity("SameIntegrityCapture");
-        await using var node=new BridgeNode(new AppSettings(),cert,()=>{});
+        await using var node=new BridgeNode(new AppSettings{Port=Port()},cert,()=>{});
+        using var peerCert=Identity("SameIntegrityReceiver");
+        var peerSettings=new AppSettings{Port=Port()};
+        await using var peer=new BridgeNode(peerSettings,peerCert,()=>{});
+        using var router=new InputRouter(node,Console.WriteLine);
+        if(returnToSource)
+        {
+            node.LocalDevice=node.LocalDevice with {DropOnRelease=true};
+            peer.LocalDevice=peer.LocalDevice with {DropOnRelease=true};
+            await peer.StartAsync();
+            peer.PairingEnabled=true;
+            await node.ConnectAsync($"127.0.0.1:{peerSettings.Port}",peer.PairingKey);
+            if(!node.SupportsDropOnRelease(peer.LocalId))throw new IOException("Drag capability was not negotiated");
+            await router.Ready.WaitAsync(TimeSpan.FromSeconds(2));
+            router.SetLayout(new[]{node.LocalId,peer.LocalId});
+        }
         using var bridge=new NativeDragBridge(node,Console.WriteLine);
         string file=Path.GetTempFileName();
         NekoBridge.Windows.Input.NativeMethods.GetCursorPos(out var original);
@@ -68,8 +90,42 @@ internal static class Program
                 var paths=await bridge.CaptureAtEdgeAsync(point.X,point.Y,ct);
                 if(paths.Count!=1||paths[0]!=file)throw new IOException("Captured wrong file");
                 DragSourceAccess.WithDesktopFileAccess(()=>{using var stream=File.OpenRead(paths[0]);});
-            },shellData:true).WaitAsync(TimeSpan.FromSeconds(8));
+                if(returnToSource)
+                {
+                    if(remoteOrigin)
+                    {
+                        // The fixture injected the press into the original OLE source.
+                        // Register that press as the controller's without pressing twice.
+                        router.Accept(peer.LocalId,new ControlMessage{Kind="enter",X=point.X-router.Left,Y=point.Y-router.Top});
+                        var held=(HashSet<int>)typeof(InputRouter).GetField("_receivedButtons",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(router)!;
+                        held.Add(1);
+                        if(!router.HoldRemoteSource(peer.LocalId))throw new IOException("Controlled source did not hold the drag");
+                        router.Accept(peer.LocalId,new ControlMessage{Kind="leave",Flags=2});
+                        if(!NativeDragBridge.SystemLeftDown||router.OwnerId!=Guid.Empty)
+                            throw new IOException("Leaving the controlled source released its original drag");
+                        router.Accept(peer.LocalId,new ControlMessage{Kind="enter",X=point.X-router.Left,Y=point.Y-router.Top});
+                        if(!NativeDragBridge.SystemLeftDown||router.OwnerId!=peer.LocalId)
+                            throw new IOException("Re-entering the controlled source lost its original drag");
+                        return;
+                    }
+                    var handle=typeof(InputRouter).GetMethod("HandlePhysical",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
+                    handle.Invoke(router,[new PhysicalInput("button",Data:1)]);
+                    if(!router.CompleteCrossing(peer.LocalId,5,20,fileDragSource:node.LocalId)
+                        ||!NativeDragBridge.SystemLeftDown||router.ActiveId!=peer.LocalId)
+                        throw new IOException("Crossing did not keep the original drag held");
+                    if(!router.CompleteCrossing(node.LocalId,point.X-router.Left,point.Y-router.Top,fileDragSource:node.LocalId)
+                        ||!NativeDragBridge.SystemLeftDown||router.ActiveId!=node.LocalId)
+                        throw new IOException("Return did not resume the original drag");
+                    int releases=0;
+                    void Released(Guid id,int x,int y){if(id==node.LocalId)releases++;}
+                    router.FileDragReleased+=Released;
+                    if((bool)handle.Invoke(router,[new PhysicalInput("button",Data:1,Flags:1)])!||releases!=1)
+                        throw new IOException("Release on the source was not passed through to Windows");
+                    router.FileDragReleased-=Released;
+                }
+            },shellData:true,returnToSource:returnToSource).WaitAsync(TimeSpan.FromSeconds(8));
             Console.WriteLine("PASS elevated desktop Shell capture and source file access");
+            if(returnToSource)Console.WriteLine($"PASS original Shell drag drops after returning to the {(remoteOrigin?"controlled":"controller")} source");
         }
         finally
         {
@@ -190,6 +246,7 @@ internal static class Program
             await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,$"native-cancel-target-{i}"),expectedTree,i%2!=0,true);
         await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-loop-left-target"),expectedTree,false);
         await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-loop-right-target"),expectedTree,true);
+        await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-release-position"),expectedTree,true,explicitDrop:true);
         await NativeDropSmoke.Check(bridge,router,b.LocalId,Guid.Empty,Path.Combine(root,"native-return-source-target"),expectedTree,false,localPaths:new[]{folder,zero});
         if(!File.ReadAllBytes(Path.Combine(folder,"nested","payload.txt")).AsSpan().SequenceEqual(bytes)||!File.Exists(zero))throw new IOException("Native drop changed source files");
         HandoffInputSmoke.Check(router,a.LocalId,b.LocalId);

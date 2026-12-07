@@ -18,7 +18,7 @@ internal static class CaptureSmoke
             if(paths.Count!=1||paths[0]!=file)throw new IOException("Captured wrong file");
         });
 
-    internal static Task Run(string file,bool edge,Func<NativeMethods.Point,CancellationToken,Task> captureFile,bool shellData=false)
+    internal static Task Run(string file,bool edge,Func<NativeMethods.Point,CancellationToken,Task> captureFile,bool shellData=false,bool returnToSource=false)
     {
         var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread=new Thread(()=>
@@ -28,6 +28,19 @@ internal static class CaptureSmoke
                 var screen=Forms.Screen.PrimaryScreen!.Bounds;
                 var cursor=new NativeMethods.Point{X=screen.Left+screen.Width/2,Y=screen.Top+screen.Height/2};
                 using var window=new Forms.Form{FormBorderStyle=Forms.FormBorderStyle.None,ShowInTaskbar=false,TopMost=true,StartPosition=Forms.FormStartPosition.Manual,Bounds=new Rectangle(cursor.X-24,cursor.Y-24,48,48)};
+                bool returned=false;
+                var sourceFinished=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                if(returnToSource)
+                {
+                    window.AllowDrop=true;
+                    window.DragEnter+=(_,e)=>e.Effect=Forms.DragDropEffects.Copy;
+                    window.DragOver+=(_,e)=>e.Effect=Forms.DragDropEffects.Copy;
+                    window.DragDrop+=(_,e)=>
+                    {
+                        returned=e.Data?.GetData(Forms.DataFormats.FileDrop) is string[] paths&&paths.Length==1&&paths[0]==file;
+                        e.Effect=returned?Forms.DragDropEffects.Copy:Forms.DragDropEffects.None;
+                    };
+                }
                 int pressed=0;
                 void ReleaseButton()
                 {
@@ -52,6 +65,16 @@ internal static class CaptureSmoke
                         {
                             NativeMethods.GetCursorPos(out var position);
                             await captureFile(position,timeout.Token);
+                            if(returnToSource)
+                            {
+                                if(!NativeDragBridge.SystemLeftDown)throw new IOException("Source button did not remain held");
+                                NativeMethods.MoveCursor(cursor.X,cursor.Y+8);
+                                await Task.Delay(100,timeout.Token);
+                                if(!NativeMethods.GetCursorPos(out var hit)||WindowFromPoint(hit)!=window.Handle)
+                                    throw new IOException("Return cursor missed the source-side drop target");
+                                ReleaseButton();
+                                await sourceFinished.Task.WaitAsync(timeout.Token);
+                            }
                         }
                         finally{Interlocked.Exchange(ref cancel,1);ReleaseButton();}
                     });
@@ -69,12 +92,18 @@ internal static class CaptureSmoke
                             // OLE's initial input wait needs a real coordinate change, not a posted message.
                             using var move=new System.Threading.Timer(_=>NativeMethods.MoveCursor(cursor.X+2,edge?screen.Top+2:cursor.Y),null,75,Timeout.Infinite);
                             if(shell!=null)
-                                Marshal.ThrowExceptionForHR(OleNative.DoDragDrop(shell,new CancelOnlySource(()=>Volatile.Read(ref cancel)!=0||timeout.IsCancellationRequested),1,out _));
+                            {
+                                int result=OleNative.DoDragDrop(shell,new FixtureDragSource(()=>Volatile.Read(ref cancel)!=0||timeout.IsCancellationRequested,returnToSource),1,out uint effect);
+                                Marshal.ThrowExceptionForHR(result);
+                                if(returnToSource&&(result!=OleNative.Drop||effect!=1||!returned))
+                                    throw new IOException($"Original Shell drag did not drop after returning: hr=0x{result:X8}, effect={effect}, callback={returned}");
+                            }
                             else
                             {
                                 var data=new Forms.DataObject();data.SetData(Forms.DataFormats.FileDrop,new[]{file});
                                 window.DoDragDrop(data,Forms.DragDropEffects.Copy);
                             }
+                            sourceFinished.TrySetResult();
                         }
                         finally{if(shell!=null)Marshal.ReleaseComObject(shell);}
                         if(capture==null)throw new IOException("Source drag ended before capture");
@@ -115,9 +144,14 @@ internal static class CaptureSmoke
     }
 
     [ComVisible(true),ClassInterface(ClassInterfaceType.None)]
-    private sealed class CancelOnlySource(Func<bool> cancelled) : IDropSource
+    private sealed class FixtureDragSource(Func<bool> cancelled,bool dropOnRelease) : IDropSource
     {
-        public int QueryContinueDrag(bool escape,uint keys) => escape||cancelled()||(keys&1)==0?OleNative.Cancel:OleNative.Ok;
+        public int QueryContinueDrag(bool escape,uint keys)
+        {
+            if(escape||cancelled())return OleNative.Cancel;
+            if((keys&1)!=0)return OleNative.Ok;
+            return dropOnRelease?OleNative.Drop:OleNative.Cancel;
+        }
         public int GiveFeedback(uint effect) => OleNative.DefaultCursors;
     }
 }

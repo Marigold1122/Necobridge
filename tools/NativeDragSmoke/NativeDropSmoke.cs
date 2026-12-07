@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Threading;
@@ -12,7 +13,7 @@ using NekoBridge.Windows.Input;
 
 internal static class NativeDropSmoke
 {
-    internal static async Task Check(NativeDragBridge bridge,InputRouter router,Guid peer,Guid offer,string destination,IReadOnlyDictionary<string,byte[]?> expected,bool rightEdge,bool cancel=false,IReadOnlyList<string>? localPaths=null)
+    internal static async Task Check(NativeDragBridge bridge,InputRouter router,Guid peer,Guid offer,string destination,IReadOnlyDictionary<string,byte[]?> expected,bool rightEdge,bool cancel=false,IReadOnlyList<string>? localPaths=null,bool explicitDrop=false)
     {
         var ready=new TaskCompletionSource<(Forms.Form Window,Point Center)>(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -89,6 +90,14 @@ internal static class NativeDropSmoke
                 return;
             }
             if(localPaths!=null)await ReleaseThroughHook(bridge,timeout.Token);
+            else if(explicitDrop)
+            {
+                if(dropped.Task.IsCompleted)throw new IOException("Shell dropped before physical release");
+                if(router.PositionFileDrop(Guid.NewGuid(),target.Center.X-router.Left,target.Center.Y-router.Top)
+                    ||!router.PositionFileDrop(peer,target.Center.X-router.Left,target.Center.Y-router.Top))
+                    throw new InvalidOperationException("Only the active controller may use the saved drop position");
+                bridge.UpdateRemoteButton(false);
+            }
             else router.Accept(peer,new ControlMessage{Kind="button",Data=1,Flags=1});
             await operation.WaitAsync(timeout.Token);
             await dropped.Task.WaitAsync(timeout.Token);

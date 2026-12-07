@@ -109,7 +109,7 @@ public sealed class NativeDragBridge : IDisposable
     }
     private void CloseCapture() { capture?.Dispose(); capture = null; }
 
-    public async Task BeginRemoteDragAsync(Guid sourcePeer, Guid offerId, TaskCompletionSource prepared, Task commit, TaskCompletionSource started, CancellationToken ct, IReadOnlyList<string>? localPaths = null, Guid? diagnosticId = null)
+    public async Task<bool> BeginRemoteDragAsync(Guid sourcePeer, Guid offerId, TaskCompletionSource prepared, Task commit, TaskCompletionSource started, CancellationToken ct, IReadOnlyList<string>? localPaths = null, Guid? diagnosticId = null)
     {
         DragSession current;
         lock (gate)
@@ -137,7 +137,7 @@ public sealed class NativeDragBridge : IDisposable
             {
                 FileOffer offer = await node.GetOfferAsync(sourcePeer, offerId, stop.Token).ConfigureAwait(false);
                 stop.Token.ThrowIfCancellationRequested();
-                if (!current.Down) return;
+                if (!current.Down) return false;
                 var cache = new RemoteFileCache(node, sourcePeer, offerId, SafeLog);
                 try { remoteData = new VirtualFileDataObject(offer, cache, ReportCopyFailure); }
                 catch { cache.Dispose(); throw; }
@@ -156,7 +156,7 @@ public sealed class NativeDragBridge : IDisposable
                 await InvokeAsync(_ => { }).WaitAsync(stop.Token).ConfigureAwait(false);
                 prepared.TrySetResult();
                 await commit.WaitAsync(stop.Token).ConfigureAwait(false);
-                var nativeDone=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var nativeDone=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 await InvokeAsync(window =>
                 {
                     if (current.Cancelled || !current.Down) { remoteData?.Abort();nativeDone.TrySetCanceled();return; }
@@ -192,7 +192,7 @@ public sealed class NativeDragBridge : IDisposable
                             if(current.DropRequested&&(hr!=OleNative.Drop||(effect&1)==0))
                                 throw new IOException("目标程序未接受文件复制，请在可写入的文件夹内松开鼠标。");
                             SafeLog(hr==OleNative.Drop&&(effect&1)!=0?"远程复制已交给目标程序。":"远程拖放已取消。");
-                            nativeDone.TrySetResult();
+                            nativeDone.TrySetResult(hr==OleNative.Drop&&(effect&1)!=0);
                         }
                         catch(Exception ex){nativeDone.TrySetException(ex);}
                         finally
@@ -230,7 +230,8 @@ public sealed class NativeDragBridge : IDisposable
                         catch(Exception ex){nativeDone.TrySetException(ex);}
                     }));
                 }).ConfigureAwait(false);
-                try{await nativeDone.Task.WaitAsync(stop.Token).ConfigureAwait(false);}
+                bool copied;
+                try{copied=await nativeDone.Task.WaitAsync(stop.Token).ConfigureAwait(false);}
                 finally
                 {
                     try
@@ -246,6 +247,7 @@ public sealed class NativeDragBridge : IDisposable
                     }
                 }
                 if(current.Failure!=null)throw new IOException("原生拖放输入失败。",current.Failure);
+                return copied;
             }
             finally { if (!started.Task.IsCompletedSuccessfully) remoteData?.Abort(); }
         }

@@ -33,7 +33,7 @@ public sealed class PeerSettings
     public int Width { get; set; }
     public int Height { get; set; }
 }
-public sealed record DeviceDescriptor(Guid Id, string Name, int Width, int Height);
+public sealed record DeviceDescriptor(Guid Id, string Name, int Width, int Height, bool DropOnRelease = false);
 public sealed record PeerSnapshot(Guid Id, string DisplayName, string Address, string StateText, int Width, int Height, bool IsConnected)
 {
     public string SizeText => $"{Width} × {Height}";
