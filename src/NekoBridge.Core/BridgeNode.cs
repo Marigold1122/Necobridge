@@ -53,6 +53,7 @@ public sealed partial class BridgeNode : IAsyncDisposable
     // Input timer/hook paths must not allocate the complete UI peer snapshot.
     public bool IsConnected(Guid id) { lock(gate) return connections.ContainsKey(id); }
     public bool SupportsDropOnRelease(Guid id) { lock(gate) return connections.TryGetValue(id,out var connection)&&connection.DropOnRelease; }
+    public bool SupportsCaptureAfterCrossing(Guid id) { lock(gate) return connections.TryGetValue(id,out var connection)&&connection.CaptureAfterCrossing; }
     public event Action<string>? Log;
     public event Action? PeersChanged;
     public event Action<Guid, ControlMessage>? MessageReceived;
@@ -194,7 +195,7 @@ public sealed partial class BridgeNode : IAsyncDisposable
             await Wire.WriteAsync(ssl, new WireMessage { Type = "ready" }, timeout.Token).ConfigureAwait(false);
             if (hello.Mode == "control")
             {
-                var connection = new Connection(client, ssl, hello.Device.Id, remoteFp, false, hello.Device.DropOnRelease);
+                var connection = new Connection(client, ssl, hello.Device.Id, remoteFp, false, hello.Device);
                 handedOff = true; await RunControlAsync(connection);
             }
             else
@@ -210,7 +211,7 @@ public sealed partial class BridgeNode : IAsyncDisposable
     {
         var (host, port) = ParseAddress(address);
         var result = await DialAsync(host, port, pairingKey, "control", Guid.Empty, 0, cancellationToken).ConfigureAwait(false);
-        var connection = new Connection(result.Client, result.Stream, result.Device.Id, result.Fingerprint, true, result.Device.DropOnRelease);
+        var connection = new Connection(result.Client, result.Stream, result.Device.Id, result.Fingerprint, true, result.Device);
         Track(() => RunControlAsync(connection));
         try { await connection.Registered.Task.WaitAsync(cancellationToken).ConfigureAwait(false); }
         catch { connection.Dispose(); throw; }
@@ -363,10 +364,11 @@ public sealed partial class BridgeNode : IAsyncDisposable
         while (!tasks.IsEmpty) await Task.WhenAll(tasks.Values.ToArray()).ConfigureAwait(false);
         lifetime.Dispose();
     }
-    private sealed class Connection(TcpClient client, SslStream stream, Guid id, string fingerprint, bool outgoing, bool dropOnRelease) : IDisposable
+    private sealed class Connection(TcpClient client, SslStream stream, Guid id, string fingerprint, bool outgoing, DeviceDescriptor device) : IDisposable
     {
         internal Guid Id => id;
-        internal bool DropOnRelease => dropOnRelease;
+        internal bool DropOnRelease => device.DropOnRelease;
+        internal bool CaptureAfterCrossing => device.CaptureAfterCrossing;
         internal string Fingerprint => fingerprint;
         internal bool Outgoing => outgoing;
         internal SslStream Stream => stream;

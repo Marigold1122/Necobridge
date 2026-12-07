@@ -30,11 +30,18 @@ internal static class CaptureSmoke
                 using var window=new Forms.Form{FormBorderStyle=Forms.FormBorderStyle.None,ShowInTaskbar=false,TopMost=true,StartPosition=Forms.FormStartPosition.Manual,Bounds=new Rectangle(cursor.X-24,cursor.Y-24,48,48)};
                 bool returned=false;
                 var sourceFinished=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var returnTargetReady=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                int returning=0;
                 if(returnToSource)
                 {
                     window.AllowDrop=true;
-                    window.DragEnter+=(_,e)=>e.Effect=Forms.DragDropEffects.Copy;
-                    window.DragOver+=(_,e)=>e.Effect=Forms.DragDropEffects.Copy;
+                    void OnTarget(object? sender,Forms.DragEventArgs e)
+                    {
+                        e.Effect=Forms.DragDropEffects.Copy;
+                        if(Volatile.Read(ref returning)!=0)returnTargetReady.TrySetResult();
+                    }
+                    window.DragEnter+=OnTarget;
+                    window.DragOver+=OnTarget;
                     window.DragDrop+=(_,e)=>
                     {
                         returned=e.Data?.GetData(Forms.DataFormats.FileDrop) is string[] paths&&paths.Length==1&&paths[0]==file;
@@ -68,8 +75,9 @@ internal static class CaptureSmoke
                             if(returnToSource)
                             {
                                 if(!NativeDragBridge.SystemLeftDown)throw new IOException("Source button did not remain held");
+                                Volatile.Write(ref returning,1);
                                 NativeMethods.MoveCursor(cursor.X,cursor.Y+8);
-                                await Task.Delay(100,timeout.Token);
+                                await returnTargetReady.Task.WaitAsync(timeout.Token);
                                 if(!NativeMethods.GetCursorPos(out var hit)||WindowFromPoint(hit)!=window.Handle)
                                     throw new IOException("Return cursor missed the source-side drop target");
                                 ReleaseButton();
@@ -96,7 +104,10 @@ internal static class CaptureSmoke
                                 int result=OleNative.DoDragDrop(shell,new FixtureDragSource(()=>Volatile.Read(ref cancel)!=0||timeout.IsCancellationRequested,returnToSource),1,out uint effect);
                                 Marshal.ThrowExceptionForHR(result);
                                 if(returnToSource&&(result!=OleNative.Drop||effect!=1||!returned))
+                                {
+                                    if(capture?.IsFaulted==true)capture.GetAwaiter().GetResult();
                                     throw new IOException($"Original Shell drag did not drop after returning: hr=0x{result:X8}, effect={effect}, callback={returned}");
+                                }
                             }
                             else
                             {

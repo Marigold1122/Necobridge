@@ -23,6 +23,11 @@ internal sealed class SourceDropCapture : HelperWindow
 
     internal void ShowAt(int x, int y)
     {
+        if (!NativeDragBridge.SystemLeftDown || !NativeMethods.GetCursorPos(out var pointer)
+            || Math.Abs((long)pointer.X - x) >= 8 || Math.Abs((long)pointer.Y - y) >= 8)
+            throw new IOException("拖放光标已离开来源位置。");
+        x = pointer.X;
+        y = pointer.Y;
         Location = new Point(x - 3, y - 3);
         Show();
         // Force an OLE hit-test even when the pointer is pinned at the edge.

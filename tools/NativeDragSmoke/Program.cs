@@ -71,12 +71,12 @@ internal static class Program
         using var router=new InputRouter(node,Console.WriteLine);
         if(returnToSource)
         {
-            node.LocalDevice=node.LocalDevice with {DropOnRelease=true};
-            peer.LocalDevice=peer.LocalDevice with {DropOnRelease=true};
+            node.LocalDevice=node.LocalDevice with {DropOnRelease=true,CaptureAfterCrossing=true};
+            peer.LocalDevice=peer.LocalDevice with {DropOnRelease=true,CaptureAfterCrossing=true};
             await peer.StartAsync();
             peer.PairingEnabled=true;
             await node.ConnectAsync($"127.0.0.1:{peerSettings.Port}",peer.PairingKey);
-            if(!node.SupportsDropOnRelease(peer.LocalId))throw new IOException("Drag capability was not negotiated");
+            if(!node.SupportsCaptureAfterCrossing(peer.LocalId))throw new IOException("Background capture capability was not negotiated");
             await router.Ready.WaitAsync(TimeSpan.FromSeconds(2));
             router.SetLayout(new[]{node.LocalId,peer.LocalId});
         }
@@ -87,9 +87,17 @@ internal static class Program
         {
             await CaptureSmoke.Run(file,true,async(point,ct)=>
             {
-                var paths=await bridge.CaptureAtEdgeAsync(point.X,point.Y,ct);
-                if(paths.Count!=1||paths[0]!=file)throw new IOException("Captured wrong file");
-                DragSourceAccess.WithDesktopFileAccess(()=>{using var stream=File.OpenRead(paths[0]);});
+                Guid dragId=Guid.Empty;
+                var handle=typeof(InputRouter).GetMethod("HandlePhysical",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
+                if(returnToSource&&!remoteOrigin)
+                {
+                    router.FileDragCrossed+=(id,source,target)=>{if(source==node.LocalId&&target==peer.LocalId)dragId=id;};
+                    handle.Invoke(router,[new PhysicalInput("button",Data:1)]);
+                    handle.Invoke(router,[new PhysicalInput("move",router.Left+router.Width-1,point.Y)]);
+                    if(dragId==Guid.Empty||router.ActiveId!=peer.LocalId||!NativeDragBridge.SystemLeftDown)
+                        throw new IOException("Pointer did not cross before file recognition");
+                    Console.WriteLine("PASS first edge moves the pointer before Windows returns the file list");
+                }
                 if(returnToSource)
                 {
                     if(remoteOrigin)
@@ -100,24 +108,33 @@ internal static class Program
                         var held=(HashSet<int>)typeof(InputRouter).GetField("_receivedButtons",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(router)!;
                         held.Add(1);
                         if(!router.HoldRemoteSource(peer.LocalId))throw new IOException("Controlled source did not hold the drag");
-                        router.Accept(peer.LocalId,new ControlMessage{Kind="leave",Flags=2});
-                        if(!NativeDragBridge.SystemLeftDown||router.OwnerId!=Guid.Empty)
+                        router.AbortRemoteHandoff(peer.LocalId);
+                        if(!NativeDragBridge.SystemLeftDown||!router.HoldRemoteSource(peer.LocalId))
+                            throw new IOException("Aborting an uncommitted crossing ended the original drag");
+                        dragId=Guid.NewGuid();
+                        router.Accept(peer.LocalId,new ControlMessage{Kind="leave",Flags=3,Id=dragId});
+                        if(!NativeDragBridge.SystemLeftDown||router.OwnerId!=Guid.Empty||!router.HasHeldRemoteSource(peer.LocalId,dragId))
                             throw new IOException("Leaving the controlled source released its original drag");
+                    }
+                }
+                NekoBridge.Windows.Input.NativeMethods.GetCursorPos(out var anchor);
+                var paths=await bridge.CaptureAtEdgeAsync(anchor.X,anchor.Y,ct);
+                if(paths.Count!=1||paths[0]!=file)throw new IOException("Captured wrong file");
+                DragSourceAccess.WithDesktopFileAccess(()=>{using var stream=File.OpenRead(paths[0]);});
+                if(returnToSource)
+                {
+                    if(remoteOrigin)
+                    {
                         router.Accept(peer.LocalId,new ControlMessage{Kind="enter",X=point.X-router.Left,Y=point.Y-router.Top});
                         if(!NativeDragBridge.SystemLeftDown||router.OwnerId!=peer.LocalId)
                             throw new IOException("Re-entering the controlled source lost its original drag");
                         return;
                     }
-                    var handle=typeof(InputRouter).GetMethod("HandlePhysical",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
-                    handle.Invoke(router,[new PhysicalInput("button",Data:1)]);
-                    if(!router.CompleteCrossing(peer.LocalId,5,20,fileDragSource:node.LocalId)
-                        ||!NativeDragBridge.SystemLeftDown||router.ActiveId!=peer.LocalId)
-                        throw new IOException("Crossing did not keep the original drag held");
-                    if(!router.CompleteCrossing(node.LocalId,point.X-router.Left,point.Y-router.Top,fileDragSource:node.LocalId)
+                    if(!router.CompleteCrossing(node.LocalId,point.X-router.Left,point.Y-router.Top,fileDragSource:node.LocalId,fileDragId:dragId)
                         ||!NativeDragBridge.SystemLeftDown||router.ActiveId!=node.LocalId)
                         throw new IOException("Return did not resume the original drag");
                     int releases=0;
-                    void Released(Guid id,int x,int y){if(id==node.LocalId)releases++;}
+                    void Released(Guid session,Guid target,int x,int y){if(session==dragId&&target==node.LocalId)releases++;}
                     router.FileDragReleased+=Released;
                     if((bool)handle.Invoke(router,[new PhysicalInput("button",Data:1,Flags:1)])!||releases!=1)
                         throw new IOException("Release on the source was not passed through to Windows");

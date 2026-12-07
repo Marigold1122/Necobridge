@@ -41,6 +41,7 @@ public partial class MainWindow : Window
     private readonly CancellationTokenSource _lifetime=new();
     private readonly Forms.NotifyIcon _tray;
     private readonly DispatcherTimer _pairingTimer;
+    private const int PreserveSource=2;
     private CancellationTokenSource? _crossStop;
     private CancellationTokenSource? _sourceCaptureStop;
     private bool _crossCommitted;
@@ -82,6 +83,8 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _targetStartupStop;
     private bool _dropOnRelease;
     private Guid _fileDragId;
+    private Task<(IReadOnlyList<string>? Paths,Guid Offer)>? _backgroundCapture;
+    private CancellationTokenSource? _backgroundCaptureStop;
     private HwndSource? _hwnd;
     private readonly int _listeningPort;
 
@@ -93,7 +96,7 @@ public partial class MainWindow : Window
         _state=new LocalState();_listeningPort=_state.Settings.Port;
         _node=new BridgeNode(_state.Settings,_state.Identity,_state.Save);
         _router=new InputRouter(_node,Log);
-        _node.LocalDevice=new DeviceDescriptor(_state.Settings.Id,_state.Settings.DeviceName,_router.Width,_router.Height,DropOnRelease:true);
+        _node.LocalDevice=new DeviceDescriptor(_state.Settings.Id,_state.Settings.DeviceName,_router.Width,_router.Height,DropOnRelease:true,CaptureAfterCrossing:true);
         _drag=new NativeDragBridge(_node,LogOnly,ShowOperationStatus);
         _clipboard=new ClipboardSync(_node,()=>_state.Settings.ClipboardEnabled,Log,Dispatcher,()=>_state.Settings.ClipboardHistoryEnabled);
         _historyStore=new HistoryStore(Path.Combine(_state.DirectoryPath,"ClipboardHistory"),new HistoryRetention(_state.Settings.ClipboardHistoryMaxItems,_state.Settings.ClipboardHistoryDays,_state.Settings.ClipboardHistoryMaxBytes));
@@ -104,6 +107,8 @@ public partial class MainWindow : Window
         _node.MessageReceived+=ReceiveControlMessage;
         _node.TransferProgress+=(peer,progress)=>UI(()=>{TrackUpdateTransfer(peer,progress);OnProgress(progress);});
         _router.EdgeCrossing+=(from,to,x,y,left)=>UI(()=>CrossEdge(from,to,x,y,left));
+        _router.FileDragCrossed+=(id,source,to)=>UI(()=>OnFileDragCrossed(id,source,to));
+        _router.DragEdgeRetreated+=()=>UI(()=>{if(_router.EdgeRetreated)_crossStop?.Cancel();});
         _router.ActiveChanged+=id=>UI(RefreshStatus);
         _router.RemoteLeftChanged+=down=>
         {
@@ -115,7 +120,7 @@ public partial class MainWindow : Window
             if(_router.ActiveId==_node.LocalId)_drag.UpdateRemoteButton(down);
             if(!down)UI(()=>{if(!_crossCommitted)_crossStop?.Cancel();ClearLogicalDrag();});
         };
-        _router.FileDragReleased+=(target,x,y)=>UI(()=>FinishFileDrag(target,x,y));
+        _router.FileDragReleased+=(fileDragId,target,x,y)=>UI(()=>FinishFileDrag(fileDragId,target,x,y));
         _router.CancelDragRequested+=()=>
         {
             _drag.CancelRemoteDrag();
@@ -357,13 +362,7 @@ public partial class MainWindow : Window
                                 throw new IOException("源端左键已松开，无法交接。");
                             var paths=_sourceCapturePaths??throw new IOException("源端缺少本地拖放路径。");
                             var offer=_sourceCapture.Offer;
-                            if(m.Flags==2&&_node.SupportsDropOnRelease(peer))
-                            {
-                                if(!_router.HoldRemoteSource(peer))throw new IOException("无法保留来源拖放。");
-                            }
-                            else _router.ReleaseSourceDrag();
-                            _sourceCapture=default;_sourceCapturePaths=null;
-                            _resumableSource=(peer,m.Id,offer,paths,DateTime.UtcNow.AddHours(1));
+                            SaveResumableSource(peer,m.Id,offer,paths,m.Flags==PreserveSource&&_node.SupportsDropOnRelease(peer));
                             SendObserved(peer,new ControlMessage{Kind="released2",Id=m.Id});
                         }
                         catch(Exception ex)
@@ -378,6 +377,9 @@ public partial class MainWindow : Window
                     if(_resumableSource is {} finished&&finished.Peer==peer&&finished.Offer==m.Id)_resumableSource=null;
                     break;
                 case "finish-source4":
+                    _router.FinishCapturedSource(peer,m.Id);
+                    if(_sourceCapture.Peer==peer&&_sourceCapture.Session==m.Id)AbortSourceCapture();
+                    if(_resumableSource is {} captured&&captured.Peer==peer&&captured.Session==m.Id)_resumableSource=null;
                     if(_resumableSource is {} held&&held.Peer==peer&&held.Offer==m.Id)
                     {
                         _router.FinishRemoteSource(peer);
@@ -399,7 +401,7 @@ public partial class MainWindow : Window
                 case "abort2":
                     if(_resumableSource is {} abandoned&&abandoned.Peer==peer&&abandoned.Session==m.Id)
                     {
-                        _router.FinishRemoteSource(peer);_resumableSource=null;
+                        _router.AbortRemoteHandoff(peer);_resumableSource=null;
                     }
                     if(_incoming is { } aborted&&aborted.Peer==peer&&aborted.Id==m.Id)aborted.Cancel("主控端取消交接");
                     if(_sourceCapture.Peer==peer&&_sourceCapture.Session==m.Id)
@@ -466,10 +468,10 @@ public partial class MainWindow : Window
             DragDiagnostics.Stage(session,"local-source-capture-ok");
             return paths;
         }
-        catch(OperationCanceledException) when(!ct.IsCancellationRequested)
+        catch(OperationCanceledException ex) when(!ct.IsCancellationRequested)
         {
             DragDiagnostics.Stage(session,"local-source-capture-timeout");
-            throw new IOException("未捕获到文件，请从桌面或资源管理器重新拖动。");
+            throw new IOException("未捕获到文件，请从桌面或资源管理器重新拖动。",ex);
         }
     }
     private async void CrossEdge(Guid from,Guid to,int x,int y,bool left)
@@ -483,7 +485,7 @@ public partial class MainWindow : Window
         Guid id=Guid.NewGuid(),capture=Guid.Empty;
         FileOffer? offer=null;
         IncomingDrag? local=null;
-        bool preparing=false,switched=false,success=false;
+        bool preparing=false,switched=false,success=false,sourcePreserved=false;
         try
         {
             if(!left){if(!_router.CompleteCrossing(to,x,y,false,generation))_router.CancelCrossing();return;}
@@ -499,26 +501,27 @@ public partial class MainWindow : Window
                 else
                 {
                     capture=Guid.NewGuid();
-                    var response=await RequestDrag(from,capture,"captured2",()=>_router.SendOrdered(from,new ControlMessage{Kind="capture2",Id=capture}),ct);
+                    bool preserve=_node.SupportsDropOnRelease(from)&&(to==_node.LocalId||_node.SupportsDropOnRelease(to));
+                    var response=await RequestDrag(from,capture,"captured2",()=>_router.SendOrdered(from,new ControlMessage{Kind="capture2",Id=capture,Flags=preserve?PreserveSource:0}),ct);
                     if(!Guid.TryParse(response.Payload,out sourceOffer)||sourceOffer==Guid.Empty)throw new IOException("源端未返回有效清单。");
+                    sourcePreserved=preserve&&response.Data==PreserveSource;
                 }
             }
             Held();
-            bool dropOnRelease=_dropOnRelease||fresh
+            bool dropOnRelease=_dropOnRelease||sourcePreserved||fresh
                 &&(source==_node.LocalId||_node.SupportsDropOnRelease(source))
                 &&(to==_node.LocalId||_node.SupportsDropOnRelease(to));
             if(dropOnRelease)
             {
                 if(to!=_node.LocalId&&!_node.SupportsDropOnRelease(to))
                     throw new IOException("请更新目标电脑后再拖放。");
-                if(capture!=Guid.Empty)
+                if(capture!=Guid.Empty&&!sourcePreserved)
                 {
-                    await RequestDrag(from,capture,"released2",()=>_router.SendOrdered(from,new ControlMessage{Kind="release2",Id=capture,Flags=2}),ct);
+                    await RequestDrag(from,capture,"released2",()=>_router.SendOrdered(from,new ControlMessage{Kind="release2",Id=capture,Flags=PreserveSource}),ct);
                     Held();
                 }
-                StopTargetStartup();
                 if(!_router.CompleteCrossing(to,x,y,expectedGeneration:generation,
-                    beforeDragSwitch:from==_node.LocalId&&from!=source?_drag.CancelRemoteDrag:null,fileDragSource:source))
+                    beforeDragSwitch:StopTargetStartup,fileDragSource:source,fileDragId:fresh?id:_fileDragId))
                     throw new OperationCanceledException();
                 _logicalSource=source;_logicalPaths=paths;_logicalOffer=sourceOffer;_dropOnRelease=true;
                 if(fresh)_fileDragId=id;
@@ -580,7 +583,7 @@ public partial class MainWindow : Window
             if(!_router.LeftDown){ClearLogicalDrag();}
         }
         catch(OperationCanceledException){if(!_quitting)LogOnly("跨屏拖放已取消：按钮已松开或控制会话已改变。");}
-        catch(Exception ex){DragDiagnostics.Failure("cross-edge",ex,id);if(!_quitting)ShowOperationStatus($"跨屏拖放失败：{ex.Message}");}
+        catch(Exception ex){DragDiagnostics.Failure("cross-edge",ex,id);if(!_quitting&&!_router.EdgeRetreated)ShowOperationStatus($"跨屏拖放失败：{ex.Message}");}
         finally
         {
             if(left&&!success)
@@ -604,8 +607,58 @@ public partial class MainWindow : Window
         void Held()
         {
             ct.ThrowIfCancellationRequested();
-            if(!_router.LeftDown||_router.Generation!=generation)throw new OperationCanceledException();
+            if(!_router.LeftDown||_router.EdgeRetreated||_router.Generation!=generation)throw new OperationCanceledException();
         }
+    }
+    private void OnFileDragCrossed(Guid id,Guid source,Guid target)
+    {
+        StopTargetStartup();
+        if(_fileDragId!=id)
+        {
+            StopBackgroundCapture();
+            _logicalSource=source;_fileDragId=id;_dropOnRelease=true;
+        }
+        if(target==source)
+        {
+            if(source==_node.LocalId&&_backgroundCapture?.IsCompletedSuccessfully!=true)StopBackgroundCapture();
+            return;
+        }
+        if(_backgroundCapture==null)
+        {
+            _backgroundCaptureStop=CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            _backgroundCapture=CaptureInBackground(id,source,_backgroundCaptureStop.Token);
+            _= _backgroundCapture.ContinueWith(task=>{_ = task.Exception;},TaskContinuationOptions.OnlyOnFaulted);
+        }
+        _currentDragTarget=target;_targetSession=Guid.NewGuid();
+        _targetStartupStop=CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _targetStartup=PrepareCapturedDrop(target,_targetSession,source,_backgroundCapture,_targetStartupStop.Token);
+        _= _targetStartup.ContinueWith(task=>{_ = task.Exception;},TaskContinuationOptions.OnlyOnFaulted);
+    }
+    private async Task<(IReadOnlyList<string>? Paths,Guid Offer)> CaptureInBackground(Guid id,Guid source,CancellationToken ct)
+    {
+        if(source==_node.LocalId)
+        {
+            try{return (await CaptureSource(id,ct),Guid.Empty);}
+            catch(IOException ex) when(ex.InnerException is OperationCanceledException){return default;}
+            finally{if(!ct.IsCancellationRequested)_router.ParkAfterSourceCapture(id);}
+        }
+        var response=await RequestDrag(source,id,"captured2",
+            ()=>_router.SendOrdered(source,new ControlMessage{Kind="capture2",Id=id,Flags=3}),ct);
+        if(response.Data==0)return default;
+        if(!Guid.TryParse(response.Payload,out var offer)||offer==Guid.Empty)
+            throw new IOException("源端未返回有效文件清单。");
+        return (null,offer);
+    }
+    private async Task PrepareCapturedDrop(Guid target,Guid id,Guid source,Task<(IReadOnlyList<string>? Paths,Guid Offer)> capture,CancellationToken ct)
+    {
+        var (paths,offer)=await capture.WaitAsync(ct);
+        if(paths==null&&offer==Guid.Empty)return;
+        await PrepareFileDrop(target,id,source,offer,paths,ct);
+    }
+    private void StopBackgroundCapture()
+    {
+        _backgroundCaptureStop?.Cancel();_backgroundCaptureStop?.Dispose();
+        _backgroundCaptureStop=null;_backgroundCapture=null;
     }
     private async Task PrepareFileDrop(Guid target,Guid id,Guid source,Guid sourceOffer,IReadOnlyList<string>? paths,CancellationToken ct)
     {
@@ -634,10 +687,9 @@ public partial class MainWindow : Window
         catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
         catch(Exception ex){DragDiagnostics.Failure("drop-target-startup",ex,id);throw;}
     }
-    private async void FinishFileDrag(Guid target,int x,int y)
+    private async void FinishFileDrag(Guid fileDragId,Guid target,int x,int y)
     {
-        if(!_dropOnRelease)return;
-        Guid fileDragId=_fileDragId;
+        if(!_dropOnRelease||_fileDragId!=fileDragId)return;
         Guid id=_targetSession;
         var stop=_targetStartupStop;
         var token=stop?.Token??CancellationToken.None;
@@ -655,6 +707,8 @@ public partial class MainWindow : Window
                 throw new IOException("文件未能交给松手时的目标电脑。");
             await _targetStartup;
             token.ThrowIfCancellationRequested();
+            if(_backgroundCapture is { IsCompletedSuccessfully:true } capture&&capture.Result==(null,Guid.Empty))
+            {completed=true;return;}
             if(target==_node.LocalId)
             {
                 if(_incoming is not {} dropping||dropping.Id!=id||!_router.PositionFileDrop(target,x,y))
@@ -673,9 +727,12 @@ public partial class MainWindow : Window
             if(_fileDragId==fileDragId&&ReferenceEquals(stop,_targetStartupStop))
             {
                 if(!completed)StopTargetStartup();
-                if(_logicalSource!=_node.LocalId&&_logicalSource!=Guid.Empty)
+                if(_backgroundCapture!=null&&_logicalSource!=_node.LocalId)
+                    _router.SendOrdered(_logicalSource,new ControlMessage{Kind="finish-source4",Id=fileDragId});
+                else if(_logicalSource!=_node.LocalId&&_logicalSource!=Guid.Empty)
                     _router.SendOrdered(_logicalSource,new ControlMessage{Kind=target==_logicalSource?"finish-source3":"finish-source4",Id=_logicalOffer});
                 _router.FinishFileDrag();
+                StopBackgroundCapture();
                 _targetStartupStop?.Dispose();_targetStartupStop=null;_targetStartup=null;
                 _currentDragTarget=Guid.Empty;_targetSession=Guid.Empty;
                 _dropOnRelease=false;_fileDragId=Guid.Empty;
@@ -704,7 +761,9 @@ public partial class MainWindow : Window
     }
     private async Task CaptureRemoteSource(Guid peer,ControlMessage request)
     {
-        if(_router.OwnerId!=peer||request.Id==Guid.Empty||_sourceCapture!=default||_sourceCaptureStop!=null)return;
+        bool background=request.Flags==3&&_node.SupportsCaptureAfterCrossing(peer);
+        if((background?!_router.HasHeldRemoteSource(peer,request.Id):_router.OwnerId!=peer)
+            ||request.Id==Guid.Empty||_sourceCapture!=default||_sourceCaptureStop!=null)return;
         using var stop=CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         stop.CancelAfter(TimeSpan.FromSeconds(12));
         _sourceCaptureStop=stop;
@@ -715,19 +774,47 @@ public partial class MainWindow : Window
             var paths=await CaptureSource(request.Id,stop.Token);
             offer=await Task.Run(()=>_node.CreateOffer(peer,paths,DragSourceAccess.WithDesktopFileAccess),stop.Token);
             stop.Token.ThrowIfCancellationRequested();
-            if(_sourceCapture!=(peer,request.Id,Guid.Empty)||_router.OwnerId!=peer||!NativeDragBridge.SystemLeftDown)throw new OperationCanceledException();
-            _sourceCapture=(peer,request.Id,offer.Id);_sourceCapturePaths=paths;
-            await _node.SendAsync(peer,new ControlMessage{Kind="captured2",Id=request.Id,Payload=offer.Id.ToString()},_lifetime.Token);
+            if(_sourceCapture!=(peer,request.Id,Guid.Empty)
+                ||(background?!_router.HasHeldRemoteSource(peer,request.Id):_router.OwnerId!=peer)
+                ||!NativeDragBridge.SystemLeftDown)throw new OperationCanceledException();
+            bool preserve=request.Flags==PreserveSource&&_node.SupportsDropOnRelease(peer);
+            if(background)
+            {
+                _sourceCapture=default;
+                _resumableSource=(peer,request.Id,offer.Id,paths,DateTime.UtcNow.AddHours(1));
+            }
+            else if(preserve)SaveResumableSource(peer,request.Id,offer.Id,paths,preserve:true);
+            else {_sourceCapture=(peer,request.Id,offer.Id);_sourceCapturePaths=paths;}
+            await _node.SendAsync(peer,new ControlMessage{Kind="captured2",Id=request.Id,Payload=offer.Id.ToString(),Data=preserve||background?PreserveSource:0},_lifetime.Token);
         }
         catch(Exception ex)
         {
             if(offer!=null)_node.RevokeOffer(offer.Id);
             if(_sourceCapture.Session==request.Id){_sourceCapture=default;_sourceCapturePaths=null;}
+            if(_resumableSource is {} saved&&saved.Peer==peer&&saved.Session==request.Id)
+            {
+                _router.AbortRemoteHandoff(peer);_resumableSource=null;
+            }
             DragDiagnostics.Failure("source-capture",ex);
             LogOnly($"源端拖放失败 [0x{ex.HResult:X8}]：{ex.Message}");
-            SendObserved(peer,new ControlMessage{Kind="captured2",Id=request.Id,Flags=1,Text="源端未能准备文件，请检查文件是否仍可访问。"});
+            bool noFile=background&&ex is IOException{InnerException:OperationCanceledException};
+            SendObserved(peer,new ControlMessage{Kind="captured2",Id=request.Id,Flags=noFile?0:1,Text=noFile?null:"源端未能准备文件，请检查文件是否仍可访问。"});
         }
-        finally{_sourceCaptureStop=null;}
+        finally
+        {
+            if(background&&!stop.IsCancellationRequested)_router.ParkAfterSourceCapture(request.Id,peer);
+            _sourceCaptureStop=null;
+        }
+    }
+    private void SaveResumableSource(Guid peer,Guid session,Guid offer,IReadOnlyList<string> paths,bool preserve)
+    {
+        if(preserve)
+        {
+            if(!_router.HoldRemoteSource(peer))throw new IOException("无法保留来源拖放。");
+        }
+        else _router.ReleaseSourceDrag();
+        _sourceCapture=default;_sourceCapturePaths=null;
+        _resumableSource=(peer,session,offer,paths,DateTime.UtcNow.AddHours(1));
     }
     private void AbortSourceCapture()
     {
@@ -858,7 +945,8 @@ public partial class MainWindow : Window
         {
             StopTargetStartup();
             if(_logicalSource!=Guid.Empty&&_logicalSource!=_node.LocalId)
-                _router.SendOrdered(_logicalSource,new ControlMessage{Kind="finish-source4",Id=_logicalOffer});
+                _router.SendOrdered(_logicalSource,new ControlMessage{Kind="finish-source4",Id=_backgroundCapture==null?_logicalOffer:_fileDragId});
+            StopBackgroundCapture();
             _router.FinishFileDrag();_dropOnRelease=false;_fileDragId=Guid.Empty;
         }
         AbortSourceCapture();_resumableSource=null;
