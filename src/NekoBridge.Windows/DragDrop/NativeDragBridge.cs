@@ -13,24 +13,42 @@ namespace NekoBridge.Windows.DragDrop;
 
 public sealed class NativeDragBridge : IDisposable
 {
-    private readonly BridgeNode node;
+    private readonly BridgeNode? node;
     private readonly Action<string> log;
     private readonly Action<string> reportCopyFailure;
     private readonly object gate = new();
     private readonly TaskCompletionSource<HelperWindow> apartment = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<WeakReference<VirtualFileDataObject>> objects = new();
     private readonly List<WeakReference<RemoteFileCache>> caches = new();
+    private readonly HashSet<DesktopDragAgent> agents=new();
     private readonly CancellationTokenSource lifetime = new();
     private SourceDropCapture? capture;
+    private NativeSourceDrag? sourceDrag;
+    private uint sourcePressThread,sourcePressProcess;
     private DragSession? session;
     private bool disposed;
-    private Exception? apartmentFailure;
     private bool apartmentStarted;
     internal static bool SystemLeftDown => (NativeMethods.GetAsyncKeyState(1) & 0x8000) != 0;
+    internal string DiagnosticState=>CaptureDiagnostics().State;
+    internal (Guid Session,string State,bool Available) CaptureDiagnostics()
+    {
+            uint foreground=NativeMethods.GetWindowThreadProcessId(NativeMethods.GetForegroundWindow(),out _);
+            var info=new NativeMethods.GuiThreadInfo{Size=Marshal.SizeOf<NativeMethods.GuiThreadInfo>()};
+            bool captureKnown=foreground!=0&&NativeMethods.GetGUIThreadInfo(foreground,ref info);
+            NativeMethods.GetWindowThreadProcessId(info.Capture,out uint captureProcess);
+            if(!Monitor.TryEnter(gate))return(Guid.Empty,$"stateLockBusy=True foregroundCaptureKnown={captureKnown} foregroundCaptureProcess={captureProcess}",false);
+            try{return(session?.DiagnosticId??sourceDrag?.SessionId??Guid.Empty,
+                $"sourceSession={sourceDrag?.SessionId:N} sourceProcess={sourceDrag?.Process} sourceThread={sourceDrag?.Thread} sourceCaptured={sourceDrag?.StillCaptured()} pressProcess={sourcePressProcess} pressThread={sourcePressThread} foregroundCaptureKnown={captureKnown} foregroundCaptureProcess={captureProcess} targetActive={session!=null} targetDown={session?.Down} targetCancelled={session?.Cancelled} desktopAgents={agents.Count} disposed={disposed}",true);}
+            finally{Monitor.Exit(gate);}
+    }
 
     public NativeDragBridge(BridgeNode node, Action<string> log, Action<string>? reportCopyFailure = null)
+        :this(log,reportCopyFailure)
     {
         this.node = node ?? throw new ArgumentNullException(nameof(node));
+    }
+    internal NativeDragBridge(Action<string> log,Action<string>? reportCopyFailure=null)
+    {
         this.log = log ?? throw new ArgumentNullException(nameof(log));
         this.reportCopyFailure = reportCopyFailure ?? log;
     }
@@ -99,6 +117,81 @@ public sealed class NativeDragBridge : IDisposable
         }
     }
     public void CancelCapture() { _ = CancelCaptureAsync(); }
+    public void BindSource(Guid sessionId,Guid controllerId)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed,this);
+            var bound = NativeSourceDrag.Bind(sessionId,controllerId,sourcePressThread,sourcePressProcess);
+            if (sourceDrag is {} previous && previous.StillCaptured())
+            {
+                if (previous.SessionId != sessionId || previous.ControllerId != controllerId)
+                    throw new IOException("来源仍有另一份原生拖动。");
+                return;
+            }
+            sourceDrag = bound;
+        }
+    }
+    public void ObserveSourcePress()
+    {
+        // OLE can reuse the same hidden capture HWND for another drag. A new
+        // physical/received press ends the old binding even if HWND/PID match.
+        // Late cleanup for that old session must never cancel the new gesture.
+        lock(gate)
+        {
+            sourceDrag=null;
+            sourcePressThread=sourcePressProcess=0;
+            if(NativeMethods.GetCursorPos(out var point))
+                sourcePressThread=NativeMethods.GetWindowThreadProcessId(NativeMethods.WindowFromPoint(point),out sourcePressProcess);
+        }
+    }
+    public bool RequestSourceCancel(Guid sessionId,Guid controllerId)
+    {
+        lock(gate)
+        {
+            if(sourceDrag is not {} bound||bound.SessionId!=sessionId||bound.ControllerId!=controllerId)return false;
+            bound.Cancel();
+            return true;
+        }
+    }
+    public bool EndSource(Guid sessionId,Guid controllerId,bool returnedToSource)
+    {
+        lock (gate)
+        {
+            if (sourceDrag is not {} bound || bound.SessionId != sessionId || bound.ControllerId != controllerId) return false;
+            if (!returnedToSource) bound.Cancel();
+            sourceDrag = null;
+            return true;
+        }
+    }
+    public async Task<bool> EndSourceAsync(Guid sessionId,Guid controllerId,bool returnedToSource,CancellationToken ct)
+    {
+        NativeSourceDrag bound;
+        lock(gate)
+        {
+            if(sourceDrag is not {} current||current.SessionId!=sessionId||current.ControllerId!=controllerId)return false;
+            bound=current;
+            if(!returnedToSource)bound.Cancel();
+        }
+        if(!returnedToSource)
+        {
+            using var stop=CancellationTokenSource.CreateLinkedTokenSource(ct);
+            stop.CancelAfter(TimeSpan.FromSeconds(2));
+            while(bound.StillCaptured())await Task.Delay(5,stop.Token).ConfigureAwait(false);
+        }
+        lock(gate)
+        {
+            if(ReferenceEquals(sourceDrag,bound))sourceDrag=null;
+        }
+        return true;
+    }
+    internal Task<bool> EndCurrentSourceAsync(CancellationToken ct)
+    {
+        lock(gate)
+        {
+            return sourceDrag is {} bound?EndSourceAsync(bound.SessionId,bound.ControllerId,false,ct):Task.FromResult(false);
+        }
+    }
     private async Task CancelCaptureAsync(SourceDropCapture? expected = null)
     {
         try
@@ -109,17 +202,33 @@ public sealed class NativeDragBridge : IDisposable
     }
     private void CloseCapture() { capture?.Dispose(); capture = null; }
 
-    public async Task<bool> BeginRemoteDragAsync(Guid sourcePeer, Guid offerId, TaskCompletionSource prepared, Task commit, TaskCompletionSource started, CancellationToken ct, IReadOnlyList<string>? localPaths = null, Guid? diagnosticId = null)
+    public Task<bool> BeginRemoteDragAsync(Guid sourcePeer, Guid offerId, TaskCompletionSource prepared, Task commit, TaskCompletionSource started, CancellationToken ct, IReadOnlyList<string>? localPaths = null, Guid? diagnosticId = null, Action<NativeCopyResult>? copyCompleted = null)
+        =>BeginDragAsync(sourcePeer,offerId,prepared,commit,started,ct,localPaths,diagnosticId,copyCompleted,null,null,
+            localPaths==null&&DragSourceAccess.RequiresDesktopWorker());
+    internal Task<bool> BeginDesktopDragAsync(Guid sourcePeer,Guid offerId,TaskCompletionSource prepared,Task commit,
+        TaskCompletionSource started,CancellationToken ct,Action<NativeCopyResult> copyCompleted)
+        =>BeginDragAsync(sourcePeer,offerId,prepared,commit,started,ct,null,null,copyCompleted,null,null,true);
+    internal Task<bool> BeginPreparedDragAsync(FileOffer offer,Func<FileEntry,CancellationToken,Task<Stream>> openFile,TaskCompletionSource prepared,
+        Task commit,TaskCompletionSource started,CancellationToken ct,Action<NativeCopyResult> copyCompleted)
+        =>BeginDragAsync(Guid.Empty,offer.Id,prepared,commit,started,ct,null,null,copyCompleted,offer,openFile,false);
+    private async Task<bool> BeginDragAsync(Guid sourcePeer,Guid offerId,TaskCompletionSource prepared,Task commit,TaskCompletionSource started,
+        CancellationToken ct,IReadOnlyList<string>? localPaths,Guid? diagnosticId,Action<NativeCopyResult>? copyCompleted,
+        FileOffer? preparedOffer,Func<FileEntry,CancellationToken,Task<Stream>>? openFile,bool desktopAgent)
     {
+        void NotifyCopy(NativeCopyResult result)
+        {
+            try { copyCompleted?.Invoke(result); }
+            catch (Exception ex) { SafeLog("复制结果回调失败：" + ex.Message); }
+        }
         DragSession current;
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if(apartmentFailure!=null)throw new InvalidOperationException("原生拖放线程未能退出，请重启应用后重试。",apartmentFailure);
             if (session != null) throw new InvalidOperationException("已有远程拖放进行中。");
             // This state is installed BEFORE awaiting metadata. A release during
             // preparation must never be lost by resetting Down after the await.
-            current = new DragSession(); session = current;
+            if (!NativeMethods.GetCursorPos(out var position)) throw new System.ComponentModel.Win32Exception();
+            current = new DragSession { Position = PackPosition(position.X, position.Y),DiagnosticId=diagnosticId??Guid.Empty }; session = current;
         }
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token, current.Stop.Token);
         using CancellationTokenRegistration registration = stop.Token.Register(() => { current.Cancelled = true; RequestWake(current); });
@@ -135,11 +244,14 @@ public sealed class NativeDragBridge : IDisposable
             }
             else
             {
-                FileOffer offer = await node.GetOfferAsync(sourcePeer, offerId, stop.Token).ConfigureAwait(false);
+                FileOffer offer = preparedOffer??await (node??throw new InvalidOperationException("缺少文件来源通道。"))
+                    .GetOfferAsync(sourcePeer, offerId, stop.Token).ConfigureAwait(false);
                 stop.Token.ThrowIfCancellationRequested();
                 if (!current.Down) return false;
-                var cache = new RemoteFileCache(node, sourcePeer, offerId, SafeLog);
-                try { remoteData = new VirtualFileDataObject(offer, cache, ReportCopyFailure); }
+                if(desktopAgent)
+                    return await RunDesktopTarget(current,sourcePeer,offer,prepared,commit,started,stop.Token,NotifyCopy).ConfigureAwait(false);
+                var cache = openFile!=null?new RemoteFileCache(openFile,SafeLog):new RemoteFileCache(node!,sourcePeer,offerId,SafeLog);
+                try { remoteData = new VirtualFileDataObject(offer, cache, ReportCopyFailure, NotifyCopy); }
                 catch { cache.Dispose(); throw; }
                 lock (gate)
                 {
@@ -151,105 +263,54 @@ public sealed class NativeDragBridge : IDisposable
                 }
                 data = remoteData;
             }
+            bool copied = false;
             try
             {
                 await InvokeAsync(_ => { }).WaitAsync(stop.Token).ConfigureAwait(false);
                 prepared.TrySetResult();
                 await commit.WaitAsync(stop.Token).ConfigureAwait(false);
-                var nativeDone=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                await InvokeAsync(window =>
+                await InvokeAsync(_ =>
                 {
-                    if (current.Cancelled || !current.Down) { remoteData?.Abort();nativeDone.TrySetCanceled();return; }
+                    stop.Token.ThrowIfCancellationRequested();
+                    if (!current.Down) return;
                     CloseCapture();
-                    if(!NativeMethods.GetCursorPos(out var cursor))throw new IOException("无法取得拖放光标位置。");
-                    if(diagnosticId is {} id)DragDiagnostics.Stage(id,$"ole-helper cursor=({cursor.X},{cursor.Y})");
-                    window.Location=new Point(cursor.X-3,cursor.Y-3);
-                    MouseEventHandler? begin=null;
-                    begin=(_,args)=>
-                    {
-                        if(args.Button!=MouseButtons.Left)return;
-                        if(diagnosticId is {} pressId)DragDiagnostics.Cursor(pressId,"ole-helper-mousedown");
-                        SafeLog("拖放阶段：辅助窗口收到原生按下。");
-                        window.MouseDown-=begin;
-                        try
-                        {
-                            if(current.Cancelled||!current.Down){nativeDone.TrySetCanceled();return;}
-                            current.Window=window;
-                            current.Started=started;
-                            // The helper only establishes a native mouse-down queue.
-                            // Hide it before OLE hit-testing; waiting for feedback to hide
-                            // leaves the first one-pixel wake inside our own source window.
-                            window.Hide();
-                            // OLE waits for real mouse input before its first feedback;
-                            // posting WM_MOUSEMOVE to this helper does not wake its capture window.
-                            using var wake=new System.Windows.Forms.Timer{Interval=30};
-                            wake.Tick+=(_,_)=>{wake.Stop();Wake(current);};
-                            wake.Start();
-                            int hr=OleNative.DoDragDrop(data,current,1,out uint effect);
-                            ReleaseNativeButton(current);
-                            if(current.Failure!=null)throw new IOException("原生拖放输入失败。",current.Failure);
-                            if(hr<0)Marshal.ThrowExceptionForHR(hr);
-                            if(current.DropRequested&&(hr!=OleNative.Drop||(effect&1)==0))
-                                throw new IOException("目标程序未接受文件复制，请在可写入的文件夹内松开鼠标。");
-                            SafeLog(hr==OleNative.Drop&&(effect&1)!=0?"远程复制已交给目标程序。":"远程拖放已取消。");
-                            nativeDone.TrySetResult(hr==OleNative.Drop&&(effect&1)!=0);
-                        }
-                        catch(Exception ex){nativeDone.TrySetException(ex);}
-                        finally
-                        {
-                            current.Window=null;
-                            ReleaseNativeButton(current);
-                            window.Hide();GC.KeepAlive(data);
-                        }
-                    };
-                    window.MouseDown+=begin;
-                    current.RemoveStart=()=>window.MouseDown-=begin;
-                    window.Show();
-                    // Verify the helper is topmost and hit-testable on the
-                    // next dispatch turn; never click through it on failure.
-                    window.BeginInvoke(new Action(()=>
-                    {
-                        if(current.Cancelled||!current.Down){nativeDone.TrySetCanceled();return;}
-                        try
-                        {
-                            if(!NativeMethods.GetCursorPos(out var latest))throw new IOException("无法取得拖放光标位置。");
-                            // Input keeps flowing during startup. Follow its latest
-                            // position instead of clicking at the stale entry point.
-                            if(!SetWindowPos(window.Handle,new IntPtr(-1),latest.X-3,latest.Y-3,0,0,0x0011)) // no size or activation
-                                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-                            if(!NativeMethods.GetCursorPos(out var position)||WindowFromPoint(position)!=window.Handle)
-                            {
-                                if(diagnosticId is {} startId)DragDiagnostics.Cursor(startId,$"ole-helper-miss requested=({latest.X},{latest.Y})");
-                                throw new IOException("拖放辅助窗口未取得鼠标位置，请重试拖放。");
-                            }
-                            Interlocked.Exchange(ref current.NativeButtonDown,1);
-                            NativeMethods.InjectMouse(0,0,2);
-                            if(diagnosticId is {} injectId)DragDiagnostics.Cursor(injectId,"ole-press-injected");
-                            SafeLog("拖放阶段：已注入原生启动按下。");
-                        }
-                        catch(Exception ex){nativeDone.TrySetException(ex);}
-                    }));
-                }).ConfigureAwait(false);
-                bool copied;
-                try{copied=await nativeDone.Task.WaitAsync(stop.Token).ConfigureAwait(false);}
-                finally
-                {
+                    // Each hover owns its message window. Destroying it removes
+                    // queued wakes before another hover can start on this STA.
+                    using var window = new HelperWindow(() => { current.NativeDown = false; Wake(current); });
+                    current.Origin = window.PointToScreen(Point.Empty);
+                    current.Started = started;
+                    Interlocked.Exchange(ref current.Handle, window.Handle);
                     try
                     {
-                        await InvokeAsync(window=>{current.RemoveStart?.Invoke();ReleaseNativeButton(current);window.Hide();})
-                            .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                        if (!current.Down) return;
+                        if (diagnosticId is {} id) DragDiagnostics.Cursor(id,"ole-direct-start");
+                        Wake(current);
+                        if (current.Failure != null) throw new IOException("无法启动原生拖放。", current.Failure);
+                        int result = OleNative.DoDragDrop(data, current, 1, out uint effect);
+                        if (current.Failure != null) throw new IOException("原生拖放消息发送失败。", current.Failure);
+                        if (result < 0) Marshal.ThrowExceptionForHR(result);
+                        copied = result == OleNative.Drop && (effect & 1) != 0;
+                        if (current.DropRequested && !copied)
+                            throw new IOException("目标程序未接受文件复制，请在可写入的文件夹内松开鼠标。");
+                        if (copied)
+                        {
+                            if (remoteData != null) remoteData.CompleteSynchronous(effect);
+                            else NotifyCopy(new NativeCopyResult(0, effect, false));
+                        }
+                        SafeLog(copied ? "远程复制已交给目标程序。" : "远程拖放已取消。");
                     }
-                    catch(TimeoutException ex)
+                    finally
                     {
-                        current.Cancelled=true;RequestWake(current);
-                        lock(gate)apartmentFailure=ex; // Never reuse a still-running OLE session.
-                        throw new IOException("原生拖放取消超时，请重启应用后重试。",ex);
+                        Interlocked.Exchange(ref current.Handle, IntPtr.Zero);
+                        GC.KeepAlive(data);
                     }
-                }
-                if(current.Failure!=null)throw new IOException("原生拖放输入失败。",current.Failure);
+                }).ConfigureAwait(false);
+                // Cancellation is acknowledged only after the native loop exits.
+                // Never publish this STA as reusable while it still owns OLE.
+                if (!copied) stop.Token.ThrowIfCancellationRequested();
                 return copied;
             }
-            finally { if (!started.Task.IsCompletedSuccessfully) remoteData?.Abort(); }
+            finally { if (!copied) remoteData?.Abort(); }
         }
         catch (Exception ex)
         {
@@ -264,6 +325,66 @@ public sealed class NativeDragBridge : IDisposable
             lock (gate) { if (ReferenceEquals(session, current)) session = null; }
             current.Stop.Dispose();
         }
+    }
+    private async Task<bool> RunDesktopTarget(DragSession current,Guid sourcePeer,FileOffer offer,TaskCompletionSource prepared,
+        Task commit,TaskCompletionSource started,CancellationToken ct,Action<NativeCopyResult> notify)
+    {
+        DesktopDragAgent? agent=null;
+        bool accepted=false;
+        try
+        {
+            long point=Volatile.Read(ref current.Position);
+            agent=await DesktopDragAgent.StartAsync(offer,(entry,token)=>node!.OpenRemoteFileAsync(sourcePeer,offer.Id,entry.Index,token),
+                unchecked((int)point),(int)(point>>32),SafeLog,ct).ConfigureAwait(false);
+            lock(gate)
+            {
+                ObjectDisposedException.ThrowIf(disposed,this);
+                agents.Add(agent);current.Agent=agent;
+                RequestWake(current);
+            }
+            prepared.TrySetResult();
+            await Task.WhenAny(commit,agent.Accepted.Task).WaitAsync(ct).ConfigureAwait(false);
+            if(commit.IsCompleted)
+            {
+                await commit.ConfigureAwait(false);agent.Commit();
+                try{await agent.Started.Task.WaitAsync(ct).ConfigureAwait(false);started.TrySetResult();}
+                catch(OperationCanceledException)when(agent.Accepted.Task.IsCompletedSuccessfully&&!agent.Accepted.Task.Result){return false;}
+            }
+            try{accepted=await agent.Accepted.Task.WaitAsync(ct).ConfigureAwait(false);}
+            catch(OperationCanceledException)when(agent.Accepted.Task.IsCompletedSuccessfully&&agent.Accepted.Task.Result){accepted=true;}
+            if(accepted)_=ObserveDesktopCopy(agent,notify);
+            return accepted;
+        }
+        catch(OperationCanceledException)when(agent!=null&&ct.IsCancellationRequested)
+        {
+            agent.Cancel();
+            // The desktop worker acknowledges cancellation after its OLE loop
+            // exits. Do not declare this hover gone merely because its token fired.
+            accepted=await agent.Accepted.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            if(accepted){_=ObserveDesktopCopy(agent,notify);return true;}
+            throw;
+        }
+        finally
+        {
+            lock(gate){if(ReferenceEquals(current.Agent,agent))current.Agent=null;}
+            if(!accepted&&agent!=null)
+            {
+                agent.Dispose();
+                using var exit=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try{await agent.WaitForExitAsync(exit.Token).ConfigureAwait(false);}
+                finally{lock(gate)agents.Remove(agent);}
+            }
+        }
+    }
+    private async Task ObserveDesktopCopy(DesktopDragAgent agent,Action<NativeCopyResult> notify)
+    {
+        try{notify(await agent.CopyEnded.Task.ConfigureAwait(false));}
+        catch(Exception ex)
+        {
+            SafeLog("桌面代理文件提取未完成："+ex.Message);
+            notify(new NativeCopyResult(ex.HResult,0,true));
+        }
+        finally{agent.Dispose();lock(gate)agents.Remove(agent);}
     }
     internal static DataObject CreateLocalDropData(IReadOnlyList<string> paths)
     {
@@ -280,66 +401,83 @@ public sealed class NativeDragBridge : IDisposable
     }
     public void UpdateRemoteButton(bool isDown)
     {
-        lock (gate) { if (session != null && !isDown) { session.Down = false; RequestWake(session); } }
+        lock (gate)
+        {
+            if (isDown || session is not {} current || !current.Down) return;
+            current.Down = false;
+            if(current.Agent is {} agent){agent.Release();return;}
+            // Consume the release on the OLE STA after the preceding pointer
+            // messages. An older QueryContinueDrag must not drop on an old target.
+            IntPtr handle = Volatile.Read(ref current.Handle);
+            if (handle != IntPtr.Zero && !OleNative.PostMessage(handle, HelperWindow.ReleaseMessage, IntPtr.Zero, IntPtr.Zero)
+                && Volatile.Read(ref current.Handle) == handle)
+                RecordInputFailure(current, new System.ComponentModel.Win32Exception());
+        }
     }
+    public void UpdatePointer(int x, int y)
+    {
+        lock (gate)
+        {
+            if (session is not {} current || !current.Down) return;
+            Interlocked.Exchange(ref current.Position, PackPosition(x, y));
+            Wake(current);
+        }
+    }
+    private static long PackPosition(int x, int y) => unchecked((long)(uint)x | ((long)y << 32));
     public void CancelRemoteDrag()
     {
         lock (gate) { if (session != null) { session.Cancelled = true; session.Stop.Cancel(); } }
     }
-    [DllImport("user32.dll",SetLastError=true)] private static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int width,int height,uint flags);
-    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(NativeMethods.Point point);
-    private static void RecordInputFailure(DragSession current,Exception error)
+    private static void RecordInputFailure(DragSession current, Exception error)
     {
-        Interlocked.CompareExchange(ref current.Failure,error,null);
-        current.Cancelled=true;
-        if(current.Window is {} window)OleNative.PostMessage(window.Handle,0x1F,IntPtr.Zero,IntPtr.Zero); // WM_CANCELMODE releases OLE capture without SendInput.
+        Interlocked.CompareExchange(ref current.Failure, error, null);
+        current.Cancelled = true;
     }
-    private static void ReleaseNativeButton(DragSession current)
-    {
-        if(Interlocked.Exchange(ref current.NativeButtonDown,0)==0)return;
-        // Async state may already be up after InputRouter injected the remote release.
-        // Our OLE thread still needs the release message for its synthetic starter.
-        try{NativeMethods.InjectMouse(0,0,4);}
-        catch(Exception ex){RecordInputFailure(current,ex);}
-    }
-    private void RequestWake(DragSession current)
+    private static void RequestWake(DragSession current)
     {
         // May be called by a low-level hook under InputRouter's lock. Never
         // inject or wait here: SendInput can wait for that very hook to return.
-        if(current.Window is not {} window)return;
-        try{window.BeginInvoke(new Action(()=>Wake(current)));}
-        catch(InvalidOperationException ex){SafeLog("无法调度原生拖放释放："+ex.Message);}
+        Wake(current);
     }
     private static void Wake(DragSession current)
     {
-        // Run only on the OLE STA, including the startup timer. A queued
-        // callback for a completed session must not touch the new session.
-        if(current.Window==null)return;
-        if(current.Cancelled||!current.Down)
+        if(current.Agent is {} agent)
         {
-            ReleaseNativeButton(current);
+            if(current.Cancelled)agent.Cancel();
+            else if(!current.Down)agent.Release();
+            else{long position=Volatile.Read(ref current.Position);agent.UpdatePointer(unchecked((int)position),(int)(position>>32));}
             return;
         }
-        if(current.Started?.Task.IsCompletedSuccessfully==true)return;
+        IntPtr handle = Volatile.Read(ref current.Handle);
+        if (handle == IntPtr.Zero) return;
         try
         {
-            if(NativeMethods.GetCursorPos(out var point))
-            {
-                Rectangle screen=Screen.FromPoint(new Point(point.X,point.Y)).Bounds;
-                NativeMethods.MoveCursor(point.X < screen.Right-1 ? point.X+1 : point.X-1,point.Y);
-            }
+            // OLE needs a mouse message with real client coordinates to perform
+            // its first hit-test. Post only to our window: no global input,
+            // cursor displacement, key-state mutation, or native button press.
+            long position = Volatile.Read(ref current.Position);
+            int x = unchecked((int)position), y = (int)(position >> 32);
+            int packed = unchecked((ushort)(x - current.Origin.X) | ((ushort)(y - current.Origin.Y) << 16));
+            if (!OleNative.PostMessage(handle, 0x200, current.NativeDown ? new IntPtr(1) : IntPtr.Zero, new IntPtr(packed))
+                && Volatile.Read(ref current.Handle) == handle)
+                throw new System.ComponentModel.Win32Exception();
         }
-        catch(Exception ex){RecordInputFailure(current,ex);}
+        catch (Exception ex) { RecordInputFailure(current, ex); }
     }
     public void Dispose()
     {
         lock (gate)
         {
             if (disposed) return; disposed = true;
+            try { sourceDrag?.Cancel(); }
+            catch (Exception ex) { SafeLog("来源拖动退出失败：" + ex.Message); }
+            sourceDrag = null;
             if (session != null) { session.Cancelled = true; RequestWake(session); }
             lifetime.Cancel();
+            foreach(var agent in agents)agent.Dispose();
+            agents.Clear();
             foreach (WeakReference<VirtualFileDataObject> weak in objects) if (weak.TryGetTarget(out VirtualFileDataObject? data)) data.Abort();
-            foreach (WeakReference<RemoteFileCache> weak in caches) if (weak.TryGetTarget(out RemoteFileCache? cache)) cache.Dispose();
+            foreach (WeakReference<RemoteFileCache> weak in caches) if (weak.TryGetTarget(out RemoteFileCache? cache)) cache.Abort();
             objects.Clear(); caches.Clear();
         }
         _ = ShutdownAsync();
@@ -354,12 +492,14 @@ public sealed class NativeDragBridge : IDisposable
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
     private sealed class DragSession : IDropSource
     {
-        internal volatile bool Down = true, Cancelled;
+        internal Guid DiagnosticId;
+        internal volatile bool Down = true, NativeDown = true, Cancelled;
         internal Exception? Failure;
-        internal int NativeButtonDown;
-        internal volatile HelperWindow? Window;
+        internal IntPtr Handle;
+        internal volatile DesktopDragAgent? Agent;
+        internal long Position;
+        internal Point Origin;
         internal TaskCompletionSource? Started;
-        internal Action? RemoveStart;
         internal bool DropRequested;
         internal readonly CancellationTokenSource Stop = new();
         // Target input is logical: pressing a native button here would click the
@@ -367,7 +507,7 @@ public sealed class NativeDragBridge : IDisposable
         public int QueryContinueDrag(bool escape, uint keys)
         {
             if (escape || Cancelled) return OleNative.Cancel;
-            if (Down) return OleNative.Ok;
+            if (NativeDown) return OleNative.Ok;
             if (Started?.Task.IsCompletedSuccessfully != true) return OleNative.Cancel;
             DropRequested = true;
             return OleNative.Drop;

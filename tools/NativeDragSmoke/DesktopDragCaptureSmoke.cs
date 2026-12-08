@@ -14,6 +14,17 @@ internal static class DesktopDragCaptureSmoke
     {
         using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(8));
         var ct=deadline.Token;
+        await DesktopDragWireSmoke.Check(ct);
+        await DesktopFileChannelSmoke.Check(ct);
+        DragSourceAccess.VerifyParent((uint)Environment.ProcessId,Environment.ProcessPath!);
+        try
+        {
+            DragSourceAccess.VerifyParent((uint)Environment.ProcessId,Environment.ProcessPath+".wrong");
+            throw new IOException("Desktop agent accepted a different executable identity");
+        }
+        catch(UnauthorizedAccessException){}
+        if(!DragSourceAccess.RequiresDesktopWorker())DragSourceAccess.VerifyDesktopContext();
+        Console.WriteLine("PASS desktop agent process identity binds executable, account/session and actual shell integrity");
         using var wire=new MemoryStream();
         string file=Path.Combine(Path.GetTempPath(),"拖放 test.txt");
         await DesktopDragCapture.WriteResultAsync(wire,new[]{file},0,ct);
@@ -26,6 +37,9 @@ internal static class DesktopDragCaptureSmoke
         await MustReject(wire,ct);
         byte[] header=new byte[4];BinaryPrimitives.WriteInt32LittleEndian(header,int.MaxValue);
         await MustReject(new MemoryStream(header),ct);
+        BinaryPrimitives.WriteInt32LittleEndian(header,-1);
+        try{await DesktopDragCapture.ReadResultAsync(new MemoryStream(header),ct);throw new Exception("Missing file data was not classified as observation ending");}
+        catch(NoFileDragException){}
         BinaryPrimitives.WriteInt32LittleEndian(header,10);
         await MustReject(new MemoryStream(header),ct);
         Console.WriteLine("PASS desktop drag protocol, bounded and validated");

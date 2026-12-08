@@ -13,15 +13,16 @@ namespace NekoBridge.Windows.DragDrop;
 // disk-backed IStream immediately; its first Read waits only for this file.
 internal sealed class RemoteFileCache : IDisposable
 {
-    private readonly BridgeNode node;
-    private readonly Guid peer, offer;
+    private readonly Func<FileEntry,CancellationToken,Task<Stream>> openRemote;
     private readonly Action<string> log;
     private readonly CancellationTokenSource stop = new();
     private readonly Dictionary<int, Task<string>> downloads = new();
     private readonly string directory = Path.Combine(Path.GetTempPath(), "NekoBridge", Guid.NewGuid().ToString("N"));
     private bool disposed;
     internal RemoteFileCache(BridgeNode node, Guid peer, Guid offer, Action<string> log)
-    { this.node = node; this.peer = peer; this.offer = offer; this.log = log; }
+        :this((entry,ct)=>node.OpenRemoteFileAsync(peer,offer,entry.Index,ct),log) { }
+    internal RemoteFileCache(Func<FileEntry,CancellationToken,Task<Stream>> openRemote,Action<string> log)
+    { this.openRemote=openRemote??throw new ArgumentNullException(nameof(openRemote));this.log=log; }
     internal Task<string> Get(FileEntry entry)
     {
         lock (downloads)
@@ -41,7 +42,7 @@ internal sealed class RemoteFileCache : IDisposable
         try
         {
             Directory.CreateDirectory(directory);
-            await using Stream remote = await node.OpenRemoteFileAsync(peer, offer, entry.Index, stop.Token).ConfigureAwait(false);
+            await using Stream remote = await openRemote(entry,stop.Token).ConfigureAwait(false);
             await using (var local = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read | FileShare.Delete, 65536, FileOptions.Asynchronous))
             {
                 byte[] buffer = new byte[65536];
@@ -65,8 +66,9 @@ internal sealed class RemoteFileCache : IDisposable
             throw;
         }
     }
-    ~RemoteFileCache() { Dispose(); }
-    public void Dispose()
+    ~RemoteFileCache() { Abort(); }
+    public void Dispose() => Abort();
+    internal void Abort()
     {
         Task<string>[] pending;
         lock (downloads) { if (disposed) return; disposed = true; stop.Cancel(); pending = new Task<string>[downloads.Count]; downloads.Values.CopyTo(pending, 0); }

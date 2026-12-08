@@ -33,7 +33,7 @@ public sealed class PeerSettings
     public int Width { get; set; }
     public int Height { get; set; }
 }
-public sealed record DeviceDescriptor(Guid Id, string Name, int Width, int Height, bool DropOnRelease = false, bool CaptureAfterCrossing = false);
+public sealed record DeviceDescriptor(Guid Id, string Name, int Width, int Height, bool DropOnRelease = false, bool CaptureAfterCrossing = false, int FileDragProtocol = 0, Guid GeometryId = default, Guid InputEpochId = default);
 public sealed record PeerSnapshot(Guid Id, string DisplayName, string Address, string StateText, int Width, int Height, bool IsConnected)
 {
     public string SizeText => $"{Width} × {Height}";
@@ -44,6 +44,9 @@ public sealed record DiscoveredPeer(Guid Id, string Name, string Host, int Port)
 }
 public sealed record ControlMessage
 {
+    public long InputSequence { get; init; }
+    public FileDragInput? FileGesture { get; init; }
+    public FileDragMessage? FileDrag { get; init; }
     public string Kind { get; init; } = "";
     public int X { get; init; }
     public int Y { get; init; }

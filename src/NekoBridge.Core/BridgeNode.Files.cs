@@ -11,9 +11,12 @@ public sealed partial class BridgeNode
     private sealed record LocalOffer(Guid Recipient, FileOffer Manifest, DateTime Expires, Dictionary<int, SourceFile> Sources, Guid SourcePeer = default, Guid SourceOffer = default, Action<Action>? WithSourceAccess = null)
     {
         internal CancellationTokenSource Stop {get;}=new();
+        internal int Holders = 1;
+        internal bool Retired;
+        internal bool Pinned => Holders > (Retired ? 0 : 1);
     }
     private readonly Dictionary<Guid, LocalOffer> offers = [];
-    public FileOffer CreateOffer(Guid recipientId, IReadOnlyList<string> paths, Action<Action>? withSourceAccess = null)
+    public FileOffer CreateOffer(Guid recipientId, IReadOnlyList<string> paths, Action<Action>? withSourceAccess = null, CancellationToken cancellationToken = default)
     {
         _ = PeerToken(recipientId);
         if (paths.Count is < 1 or > 10000) throw new ArgumentException("一次最多提供 10000 个项目。", nameof(paths));
@@ -22,6 +25,7 @@ public sealed partial class BridgeNode
         {
             foreach (string path in paths)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
                 Add(full, Path.GetFileName(full));
             }
@@ -29,10 +33,12 @@ public sealed partial class BridgeNode
         var manifest = new FileOffer { Id = Guid.NewGuid(), Entries = entries, TotalBytes = total, ItemCount = paths.Count, DisplayName = paths.Count == 1 ? entries[0].RelativePath : $"{paths.Count} 个项目" };
         ValidateOffer(manifest);
         if (JsonSerializer.SerializeToUtf8Bytes(new WireMessage { Type = "offer", Offer = manifest }, Wire.Json).Length > Wire.MaxFrame) throw new IOException("文件清单超过协议大小限制。");
+        cancellationToken.ThrowIfCancellationRequested();
         RegisterOffer(new(recipientId, manifest, DateTime.UtcNow.AddHours(1), sources, WithSourceAccess: withSourceAccess));
         return CloneOffer(manifest);
         void Add(string full, string relative)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (entries.Count >= 10000) throw new IOException("文件清单最多包含 10000 个文件和目录。");
             if (relative.Length > 2000 || relative.Split('/').Length > 128 || relative.Replace('\\', '/').Split('/').Any(UnsafeSegment)) throw new IOException("文件路径过长或包含不支持的名称。");
             CheckNoLinks(full);
@@ -68,12 +74,45 @@ public sealed partial class BridgeNode
     {
         lock (gate)
         {
-            foreach (Guid expired in offers.Where(p => p.Value.Expires <= DateTime.UtcNow).Select(p => p.Key).ToArray()) offers.Remove(expired);
+            foreach (Guid expired in offers.Where(p => p.Value.Expires <= DateTime.UtcNow && !p.Value.Pinned).Select(p => p.Key).ToArray()) offers.Remove(expired);
             if (offers.Count >= 64) throw new IOException("同时有效的拖放请求过多，请取消旧请求。");
             offers.Add(offer.Manifest.Id, offer);
         }
     }
-    public void RetireOffer(Guid offerId){lock(gate)offers.Remove(offerId);}
+    public void RetireOffer(Guid offerId)
+    {
+        lock (gate)
+        {
+            if (!offers.TryGetValue(offerId,out var offer) || offer.Retired) return;
+            offer.Retired = true;
+            if (--offer.Holders == 0) offers.Remove(offerId);
+        }
+    }
+    public IDisposable RetainOffer(Guid offerId)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed,this);
+            if (!offers.TryGetValue(offerId,out var offer) || offer.Expires <= DateTime.UtcNow && !offer.Pinned)
+                throw new IOException("文件提供授权已结束。");
+            offer.Holders = checked(offer.Holders + 1);
+            return new OfferLease(this,offer);
+        }
+    }
+    private sealed class OfferLease(BridgeNode owner,LocalOffer offer) : IDisposable
+    {
+        private BridgeNode? node = owner;
+        public void Dispose()
+        {
+            var current = Interlocked.Exchange(ref node,null);
+            if (current == null) return;
+            lock (current.gate)
+            {
+                if (--offer.Holders == 0 && current.offers.TryGetValue(offer.Manifest.Id,out var registered)
+                    && ReferenceEquals(registered,offer)) current.offers.Remove(offer.Manifest.Id);
+            }
+        }
+    }
     public void RevokeOffer(Guid offerId)
     {
         LocalOffer? offer;
@@ -84,7 +123,7 @@ public sealed partial class BridgeNode
     {
         lock (gate)
         {
-            if (!offers.TryGetValue(offerId, out var offer) || offer.Recipient != peerId || offer.Expires <= DateTime.UtcNow) throw new AuthenticationException("文件请求不存在、已到期或不属于该设备。");
+            if (!offers.TryGetValue(offerId, out var offer) || offer.Recipient != peerId || offer.Expires <= DateTime.UtcNow && !offer.Pinned) throw new AuthenticationException("文件请求不存在、已到期或不属于该设备。");
             return offer;
         }
     }

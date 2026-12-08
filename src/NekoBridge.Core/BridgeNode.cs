@@ -54,6 +54,8 @@ public sealed partial class BridgeNode : IAsyncDisposable
     public bool IsConnected(Guid id) { lock(gate) return connections.ContainsKey(id); }
     public bool SupportsDropOnRelease(Guid id) { lock(gate) return connections.TryGetValue(id,out var connection)&&connection.DropOnRelease; }
     public bool SupportsCaptureAfterCrossing(Guid id) { lock(gate) return connections.TryGetValue(id,out var connection)&&connection.CaptureAfterCrossing; }
+    public bool SupportsFileDragProtocol(Guid id) { lock(gate) return connections.TryGetValue(id,out var connection)&&connection.Device.FileDragProtocol==FileDragMessage.CurrentVersion; }
+    public DeviceDescriptor? RemoteDevice(Guid id) { lock(gate) return connections.TryGetValue(id,out var connection)?connection.Device:null; }
     public event Action<string>? Log;
     public event Action? PeersChanged;
     public event Action<Guid, ControlMessage>? MessageReceived;
@@ -287,6 +289,8 @@ public sealed partial class BridgeNode : IAsyncDisposable
                     else if (frame.Type == "message" && frame.Message != null)
                     {
                         ValidateMessage(frame.Message);
+                        if (frame.Message.FileDrag is {} drag)
+                            ValidateDragSender(drag,connection.Device,LocalDevice);
                         try { MessageReceived?.Invoke(connection.Id, frame.Message); } catch (Exception ex) { Report("消息处理失败：" + ex.Message); }
                     }
                     else throw new InvalidDataException("控制消息无效。");
@@ -315,29 +319,61 @@ public sealed partial class BridgeNode : IAsyncDisposable
     {
         ValidateMessage(message);
         Connection connection; lock (gate) connection = connections.GetValueOrDefault(peerId) ?? throw new IOException("设备未连接。");
+        if (message.FileDrag is {} drag) ValidateDragSender(drag,LocalDevice,connection.Device);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token, connection.Stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(10));
         try { await connection.WriteAsync(new WireMessage { Type = "message", Message = message }, timeout.Token).ConfigureAwait(false); }
         catch { connection.Dispose(); throw; }
     }
     public void Disconnect(Guid peerId, bool forget = false)
     {
+        List<LocalOffer> revoked = [];
         lock (gate)
         {
             if (connections.Remove(peerId, out var connection)) connection.Dispose();
             if (peerLifetimes.Remove(peerId, out var cts)) { cts.Cancel(); cts.Dispose(); }
             if (forget) { settings.Peers.RemoveAll(p => p.Id == peerId); if (settings.LayoutRevision == 0) settings.Layout.RemoveAll(id => id == peerId); persist(); }
-            foreach (var id in offers.Where(p => p.Value.Recipient == peerId || p.Value.SourcePeer == peerId).Select(p => p.Key).ToArray()) offers.Remove(id);
+            foreach (var id in offers.Where(p => p.Value.Recipient == peerId || p.Value.SourcePeer == peerId).Select(p => p.Key).ToArray())
+                if (offers.Remove(id,out var offer)) revoked.Add(offer);
         }
+        foreach (var offer in revoked) offer.Stop.Cancel();
         Changed();
     }
     private static void ValidateMessage(ControlMessage message)
     {
-        if (message.Kind is not ("enter" or "leave" or "move" or "button" or "wheel" or "key" or "keepalive" or "yield" or "clipboard" or "capture" or "dragoffer" or "dragready" or "capture2" or "captured2" or "prepare2" or "prepare-source3" or "finish-source3" or "commit2" or "started2" or "release2" or "released2" or "abort2" or "dragcancel" or "manualoffer" or "manualdone" or "layout" or "layout2" or "drop4" or "dropped4" or "finish-source4")) throw new InvalidDataException("未知控制事件。");
+        if (message.Kind is not ("enter" or "leave" or "move" or "button" or "wheel" or "key" or "keepalive" or "yield" or "clipboard" or "capture" or "dragoffer" or "dragready" or "capture2" or "captured2" or "prepare2" or "prepare-source3" or "finish-source3" or "commit2" or "started2" or "release2" or "released2" or "abort2" or "dragcancel" or "manualoffer" or "manualdone" or "layout" or "layout2" or "drop4" or "dropped4" or "finish-source4" or "filedrag1" or "dragdiag-request1" or "dragdiag-result1")) throw new InvalidDataException("未知控制事件。");
         if (message.Text?.Length > 512000 || message.Payload?.Length > 512000) throw new InvalidDataException("控制消息过大。");
+        if (message.InputSequence < 0) throw new InvalidDataException("输入序号无效。");
+        if(message.Kind is "dragdiag-request1" or "dragdiag-result1")
+        {
+            if(message.Id==Guid.Empty||message.Payload==null||!Guid.TryParseExact(message.Payload,"N",out var session)||session==Guid.Empty
+                ||message.FileGesture!=null||message.X!=0||message.Y!=0||message.Data!=0||message.Flags!=0||message.InputSequence!=0
+                ||message.Kind=="dragdiag-request1"&&message.Text!=null
+                ||message.Kind=="dragdiag-result1"&&(message.Text==null||message.Text.Length>16384))
+                throw new InvalidDataException("拖放诊断请求或结果无效。");
+        }
+        if (message.FileGesture is {} gesture && (gesture.SessionId == Guid.Empty || gesture.SourceId == Guid.Empty
+            || message.Kind is not ("enter" or "leave" or "move" or "button" or "wheel" or "key" or "keepalive" or "yield")))
+            throw new InvalidDataException("输入手势标识无效。");
+        if (message.Kind == "filedrag1")
+        {
+            if (message.FileDrag == null) throw new InvalidDataException("文件拖放消息为空。");
+            message.FileDrag.Validate();
+        }
+        else if (message.FileDrag != null) throw new InvalidDataException("文件拖放消息类型无效。");
+    }
+    private static void ValidateDragSender(FileDragMessage message,DeviceDescriptor sender,DeviceDescriptor recipient)
+    {
+        if (sender.FileDragProtocol != FileDragMessage.CurrentVersion || recipient.FileDragProtocol != FileDragMessage.CurrentVersion)
+            throw new InvalidDataException("两端尚未协商相同的文件拖放会话协议。");
+        if (!message.AuthorizedSender(sender.Id,recipient.Id)
+            || sender.Id == message.ControllerId && message.InputEpochId != sender.InputEpochId)
+            throw new AuthenticationException("文件拖放消息的所有者或输入代次不匹配。");
     }
     private static void ValidateDevice(DeviceDescriptor d)
     {
         if (d.Id == Guid.Empty || string.IsNullOrWhiteSpace(d.Name) || d.Name.Length > 80 || d.Name.Any(char.IsControl) || d.Width is < 1 or > 65536 || d.Height is < 1 or > 65536) throw new InvalidDataException("设备信息无效。");
+        if (d.FileDragProtocol is < 0 or > 65535 || d.FileDragProtocol > 0 && (d.GeometryId == Guid.Empty || d.InputEpochId == Guid.Empty))
+            throw new InvalidDataException("文件拖放协议或屏幕几何标识无效。");
     }
     private static string CleanName(string name)
     {
@@ -367,6 +403,7 @@ public sealed partial class BridgeNode : IAsyncDisposable
     private sealed class Connection(TcpClient client, SslStream stream, Guid id, string fingerprint, bool outgoing, DeviceDescriptor device) : IDisposable
     {
         internal Guid Id => id;
+        internal DeviceDescriptor Device => device;
         internal bool DropOnRelease => device.DropOnRelease;
         internal bool CaptureAfterCrossing => device.CaptureAfterCrossing;
         internal string Fingerprint => fingerprint;

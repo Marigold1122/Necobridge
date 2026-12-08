@@ -3,10 +3,41 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Threading.Tasks;
 using NekoBridge.Windows.DragDrop;
 
 internal static class ShellDrop
 {
+    [ComVisible(true),ClassInterface(ClassInterfaceType.None)]
+    internal sealed class ObservedTarget(IDropTarget shell,TaskCompletionSource entered,TaskCompletionSource reentered,TaskCompletionSource dropped,Action? onDrop=null):IDropTarget
+    {
+        private int enters;
+        internal Action? BeforeOver;
+        internal Action? Left;
+        internal Action<IDataObject>? DeferredCopy;
+        public int DragEnter(IDataObject data,uint keys,Point point,ref uint effect)
+        {
+            Console.WriteLine($"Native target DragEnter keys={keys} effect={effect}");
+            if(data is IDataObjectAsyncCapability asynchronous)asynchronous.SetAsyncMode(DeferredCopy!=null);
+            int result=shell.DragEnter(data,keys,point,ref effect);
+            if(result>=0&&effect==1){entered.TrySetResult();if(++enters>1)reentered.TrySetResult();}
+            return result;
+        }
+        public int DragOver(uint keys,Point point,ref uint effect){BeforeOver?.Invoke();return shell.DragOver(keys,point,ref effect);}
+        public int DragLeave(){int result=shell.DragLeave();Left?.Invoke();return result;}
+        public int Drop(IDataObject data,uint keys,Point point,ref uint effect)
+        {
+            onDrop?.Invoke();
+            if(DeferredCopy!=null){shell.DragLeave();DeferredCopy(data);effect=1;return 0;}
+            try
+            {
+                int result=shell.Drop(data,keys,point,ref effect);Marshal.ThrowExceptionForHR(result);
+                if(effect!=1)throw new InvalidOperationException("Shell rejected native copy");
+                dropped.TrySetResult();return result;
+            }
+            catch(Exception ex){dropped.TrySetException(ex);return Marshal.GetHRForException(ex);}
+        }
+    }
     internal static IDataObject OpenFileData(string source)
     {
         var iid=typeof(IShellItem).GUID;
@@ -35,12 +66,12 @@ internal static class ShellDrop
         }
         finally{Marshal.ReleaseComObject(item);}
     }
-    internal static void Check(VirtualFileDataObject data,string destination,IReadOnlyDictionary<string,byte[]?> expected)
+    internal static void Check(IDataObject data,string destination,IReadOnlyDictionary<string,byte[]?> expected)
     {
         var target=Open(destination);
         try
         {
-            data.SetAsyncMode(false);
+            if(data is IDataObjectAsyncCapability asynchronous)asynchronous.SetAsyncMode(false);
             uint effect=1;
             Marshal.ThrowExceptionForHR(target.DragEnter(data,1,new Point(),ref effect));
             if(effect!=1){target.DragLeave();throw new Exception("Windows Shell refused file data object on DragEnter");}
@@ -56,7 +87,8 @@ internal static class ShellDrop
         {
             string path=Path.Combine(destination,entry.Key);
             if(entry.Value==null){if(!Directory.Exists(path))throw new Exception("Windows Shell did not create expected directory");}
-            else if(!File.Exists(path)||!File.ReadAllBytes(path).AsSpan().SequenceEqual(entry.Value))throw new Exception("Windows Shell did not write exact contents");
+            else if(!File.Exists(path)||!File.ReadAllBytes(path).AsSpan().SequenceEqual(entry.Value))
+                throw new Exception($"Windows Shell did not write exact contents for {entry.Key}; exists={File.Exists(path)}, actualLength={(File.Exists(path)?new FileInfo(path).Length:-1)}, expectedLength={entry.Value.Length}");
         }
         Console.WriteLine("PASS Windows Shell native folder drop writes all expected files and directories");
     }

@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
@@ -21,7 +22,15 @@ internal static class DesktopDragCapture
     internal const string Argument = "--desktop-drag-capture";
     private const int MaxPayload = 2 * 1024 * 1024;
     private const int TimeoutStatus = -1, NoPointerStatus = -2, FailedStatus = -3;
-    private static string PipeName(Guid nonce) => $"NekoBridge-DesktopDrag-{nonce:N}";
+    internal static string PipeName(Guid nonce) => $"NekoBridge-DesktopDrag-{nonce:N}";
+    internal static NamedPipeServerStream CreateServer(string name)
+    {
+        using var identity=WindowsIdentity.GetCurrent();
+        var sid=identity.User??throw new UnauthorizedAccessException();
+        var security=new PipeSecurity();security.SetAccessRuleProtection(true,false);
+        security.AddAccessRule(new PipeAccessRule(sid,PipeAccessRights.FullControl,AccessControlType.Allow));
+        return NamedPipeServerStreamAcl.Create(name,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,65536,65536,security);
+    }
 
     internal static async Task<IReadOnlyList<string>> CaptureAsync(int x, int y, CancellationToken ct)
     {
@@ -36,15 +45,7 @@ internal static class DesktopDragCapture
     internal static async Task<NamedPipeClientStream> ConnectDesktopWorkerAsync(Guid nonce, string command, CancellationToken ct)
     {
         string executable = Environment.ProcessPath!;
-        var launched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var sta = new Thread(() =>
-        {
-            try { ct.ThrowIfCancellationRequested(); DragSourceAccess.Launch(executable,command); launched.TrySetResult(); }
-            catch (Exception ex) { launched.TrySetException(ex); }
-        }) { IsBackground = true, Name = "NekoBridge Explorer launcher" };
-        sta.SetApartmentState(ApartmentState.STA);
-        sta.Start();
-        await launched.Task.WaitAsync(ct).ConfigureAwait(false);
+        await LaunchWorkerAsync(executable,command,ct).ConfigureAwait(false);
         var pipe = new NamedPipeClientStream(".", PipeName(nonce), PipeDirection.InOut,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous);
         try
@@ -57,6 +58,29 @@ internal static class DesktopDragCapture
         }
         catch { pipe.Dispose(); throw; }
     }
+    internal static async Task LaunchWorkerAsync(string executable,string command,CancellationToken ct,bool matchDesktop=false)
+    {
+        var launched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sta = new Thread(() =>
+        {
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                if(matchDesktop&&!DragSourceAccess.RequiresDesktopWorker())
+                {
+                    using var process=Process.Start(new ProcessStartInfo(executable,command)
+                        {UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden})
+                        ??throw new IOException("Windows 未启动桌面拖放代理。");
+                }
+                else DragSourceAccess.Launch(executable,command);
+                launched.TrySetResult();
+            }
+            catch (Exception ex) { launched.TrySetException(ex); }
+        }) { IsBackground = true, Name = "NekoBridge Explorer launcher" };
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        await launched.Task.WaitAsync(ct).ConfigureAwait(false);
+    }
 
     internal static int RunWorker(string[] args)
     {
@@ -68,13 +92,7 @@ internal static class DesktopDragCapture
         try
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            using var identity = WindowsIdentity.GetCurrent();
-            var sid = identity.User ?? throw new UnauthorizedAccessException();
-            var security = new PipeSecurity();
-            security.SetAccessRuleProtection(true, false);
-            security.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.FullControl, AccessControlType.Allow));
-            using var pipe = NamedPipeServerStreamAcl.Create(PipeName(nonce), PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous, 4096, 4096, security);
+            using var pipe = CreateServer(PipeName(nonce));
             pipe.WaitForConnectionAsync(deadline.Token).GetAwaiter().GetResult();
             if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint client) || client != parent) return 2;
             var bounds = SystemInformation.VirtualScreen;
@@ -135,7 +153,7 @@ internal static class DesktopDragCapture
         byte[] header = new byte[4];
         await pipe.ReadExactlyAsync(header, ct).ConfigureAwait(false);
         int length = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (length == TimeoutStatus) throw new IOException("普通权限拖放窗口未捕获到文件，请重试。");
+        if (length == TimeoutStatus) throw new NoFileDragException(new OperationCanceledException());
         if (length == NoPointerStatus) throw new IOException("拖放已取消或光标已离开桌面。");
         if (length == FailedStatus) throw new IOException("普通权限拖放窗口无法读取文件列表。");
         if (length is <= 0 or > MaxPayload) throw new IOException("拖放辅助进程返回了无效的文件清单。");
@@ -160,7 +178,7 @@ internal static class DesktopDragCapture
     }
 
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
+    internal static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
+    internal static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
 }

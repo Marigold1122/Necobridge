@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
@@ -39,13 +40,20 @@ internal sealed class InputRouter : IDisposable
     private bool _dragCrossingBlocked;
     private Guid _fileDragSource;
     private Guid _fileDragId;
+    private bool _fileDragSessionProtocol;
+    private Guid _localSourcePress;
+    private bool _localSourceEnded;
     private Guid _heldSourceOwner;
     private Guid _heldSourceId;
+    private bool _heldSessionSource, _heldSessionCancelPending;
     private bool _dropPending;
     private NativeMethods.Point? _localReturnPoint;
     private bool _paused;
     private bool _disposed;
     private bool _reportedReceiverReplay;
+    private NativeMethods.Point? _localPointer;
+    private long _inputSequence, _lastLocalInputSequence;
+    private readonly Dictionary<Guid,(Guid Scope,long Sequence)> _incomingSequences=new();
     private (Guid Peer,ControlMessage Message)? _move;
     private long _lastKeepAlive;
     private readonly CursorParking _parking;
@@ -57,8 +65,11 @@ internal sealed class InputRouter : IDisposable
     internal event Action<Guid>? ActiveChanged;
     internal event Action<bool>? RemoteLeftChanged;
     internal event Action<bool>? PhysicalLeftChanged;
-    internal event Action<Guid,Guid,int,int>? FileDragReleased;
+    internal event Action<int,int>? LocalPointerMoved;
+    internal event Action<FileDragReleaseSnapshot>? FileDragReleased;
     internal event Action? CancelDragRequested;
+    internal event Action<Guid,Guid>? SessionSourceHeld;
+    internal event Action<Guid,Guid>? SessionSourceCancelRequested;
     internal event Action? EmergencyReturned;
     internal int Left=>NativeMethods.GetSystemMetrics(76);
     internal int Top=>NativeMethods.GetSystemMetrics(77);
@@ -68,6 +79,14 @@ internal sealed class InputRouter : IDisposable
     internal Guid OwnerId { get {lock(_gate)return _owner;} }
     internal bool LeftDown { get {lock(_gate)return _leftDown;} }
     internal bool Paused {get{lock(_gate)return _paused;}}
+    internal string DiagnosticState=>CaptureDiagnostics().State;
+    internal (Guid Session,string State,bool Available) CaptureDiagnostics()
+    {
+        if(!Monitor.TryEnter(_gate))return(Guid.Empty,"stateLockBusy=True",false);
+        try{return(_fileDragId!=Guid.Empty?_fileDragId:_heldSourceId!=Guid.Empty?_heldSourceId:_localSourcePress,
+            $"active={_active:N} owner={_owner:N} gesture={_fileDragId:N} source={_fileDragSource:N} sessionProtocol={_fileDragSessionProtocol} left={_leftDown} receivedButtons={_receivedButtons.Count} receivedKeys={_receivedKeys.Count} physicalButtons={_physicalButtons.Count} sourcePress={_localSourcePress:N} heldSource={_heldSourceId:N} dropPending={_dropPending} edgePending={_edgePending} starting={_dragStarting} paused={_paused} input={_inputSequence}",true);}
+        finally{Monitor.Exit(_gate);}
+    }
     internal bool EdgeRetreated {get{lock(_gate)return _edgeRetreated;}}
     internal Task Ready=>_hooks.Ready;
     internal InputRouter(BridgeNode node,Action<string> log)
@@ -110,6 +129,7 @@ internal sealed class InputRouter : IDisposable
     {
         if(input.Data!=1)return;
         _leftDown=input.Flags==0;
+        if(_leftDown){_localSourcePress=Guid.Empty;_localSourceEnded=false;}
         if(!_leftDown)_dragCrossingBlocked=false;
         PhysicalLeftChanged?.Invoke(_leftDown);
     }
@@ -146,6 +166,8 @@ internal sealed class InputRouter : IDisposable
                 }
                 return false;
             }
+            long physicalSequence=checked(++_inputSequence);
+            if(_active==_node.LocalId)_lastLocalInputSequence=physicalSequence;
             if(e.Kind=="emergency")
             {
                 _leftDown=false;ReturnLocalLocked();ReleaseReceivedLocked();_owner=Guid.Empty;
@@ -185,12 +207,22 @@ internal sealed class InputRouter : IDisposable
                     int x=(int)Math.Round(_x),y=(int)Math.Round(_y);
                     if(_active==_node.LocalId&&NativeMethods.GetCursorPos(out var point))
                     {x=point.X-Left;y=point.Y-Top;}
-                    FileDragReleased?.Invoke(_fileDragId,_active,x,y);
+                    long finalSequence;
+                    if(_active==_node.LocalId)finalSequence=_lastLocalInputSequence=checked(++_inputSequence);
+                    else finalSequence=Queue(_active,new ControlMessage{Kind="move",X=x,Y=y});
+                    Guid geometry=_active==_node.LocalId?_node.LocalDevice.GeometryId:_node.RemoteDevice(_active)?.GeometryId??Guid.Empty;
+                    FileDragReleased?.Invoke(new FileDragReleaseSnapshot(_fileDragId,_active,x,y,finalSequence,geometry,_node.LocalDevice.InputEpochId));
                     if(_dropPending)return true;
+                    _localSourcePress=Guid.Empty;_localSourceEnded=false;
                     _fileDragSource=Guid.Empty;
                     return false;
                 }
                 ObserveLeftButton(e);
+                if(e.Data==1&&e.Flags==1&&_localSourcePress!=Guid.Empty&&_localSourceEnded)
+                {
+                    _localSourcePress=Guid.Empty;_localSourceEnded=false;
+                    return false; // The original source press receives its real UP.
+                }
             }
             if(_paused)return false;
             if(_parkController!=Guid.Empty && !e.SourceInjected)
@@ -203,6 +235,7 @@ internal sealed class InputRouter : IDisposable
             if(e.Kind=="move"&&_dragStarting)return true;
             if(_active==_node.LocalId)
             {
+                if(e.Kind=="move")ObserveLocalPointer(e.X,e.Y);
                 if(e.Kind=="move"&&_edgePending&&!_edgeRetreated
                     &&RetreatedFromEdge(_pendingLocalEdge,e.X-Left,e.Y-Top,Width,Height))
                 {
@@ -272,8 +305,8 @@ internal sealed class InputRouter : IDisposable
         var size=Size(next);var entry=LayoutSync.Entry(side,x,y,width,height,size.W,size.H);
         if(_dropPending)CancelPendingDrop();
         if(_leftDown&&(_fileDragId!=Guid.Empty
-            ||((_active==_node.LocalId||_node.SupportsCaptureAfterCrossing(_active))
-            &&(next==_node.LocalId||_node.SupportsCaptureAfterCrossing(next)))))
+            ||((_active==_node.LocalId||_node.SupportsFileDragProtocol(_active)||_node.SupportsCaptureAfterCrossing(_active))
+            &&(next==_node.LocalId||_node.SupportsFileDragProtocol(next)||_node.SupportsCaptureAfterCrossing(next)))))
         {
             Guid from=_active,source=_fileDragSource==Guid.Empty?from:_fileDragSource;
             Guid id=_fileDragId==Guid.Empty?Guid.NewGuid():_fileDragId;
@@ -307,13 +340,23 @@ internal sealed class InputRouter : IDisposable
         {
             bool fileDrag=fileDragSource!=Guid.Empty;
             if(_paused || !_layout.Contains(target) || _dropPending || _edgeRetreated || ((nativeDrag||fileDrag)&&!_leftDown) || (expectedGeneration>=0&&expectedGeneration!=_generation))return false;
+            bool sessionProtocol=fileDrag&&(_fileDragId==fileDragId?_fileDragSessionProtocol:
+                _node.LocalDevice.FileDragProtocol==FileDragMessage.CurrentVersion
+                &&(fileDragSource==_node.LocalId||_node.SupportsFileDragProtocol(fileDragSource))
+                &&(target==_node.LocalId||_node.SupportsFileDragProtocol(target)));
             beforeDragSwitch?.Invoke();
             FlushMoveLocked();
             bool leavingLocal=_active==_node.LocalId;
-            if(!leavingLocal)Queue(_active,new ControlMessage{Kind="leave",Flags=fileDrag&&_active==fileDragSource?(captureInBackground?3:2):1,Id=captureInBackground?fileDragId:Guid.Empty});
+            if(!leavingLocal)Queue(_active,new ControlMessage{Kind="leave",Flags=fileDrag&&_active==fileDragSource?(captureInBackground?3:2):1,Id=captureInBackground?fileDragId:Guid.Empty,
+                FileGesture=sessionProtocol?new FileDragInput(fileDragId,fileDragSource,_active==fileDragSource):null});
             else
             {
                 if(NativeMethods.GetCursorPos(out var point))_localReturnPoint=point;
+                if(sessionProtocol&&fileDragSource==_node.LocalId)
+                {
+                    _localSourcePress=fileDragId;_localSourceEnded=false;
+                    SessionSourceHeld?.Invoke(_node.LocalId,fileDragId);
+                }
                 foreach(var key in _physicalKeys)NativeMethods.InjectKey(key.Key,key.Value.Scan,true,key.Value.Extended);
                 foreach(int button in _physicalButtons)if(!fileDrag||button!=1)InjectButton(button,true);
                 if(!nativeDrag&&target!=_node.LocalId&&!(captureInBackground&&fileDragSource==_node.LocalId))
@@ -323,12 +366,15 @@ internal sealed class InputRouter : IDisposable
             _dragStarting=nativeDrag;
             _fileDragSource=fileDragSource;
             _fileDragId=fileDragId;
+            _fileDragSessionProtocol=sessionProtocol;
             _active=target;_x=x;_y=y;_edgePending=false;
             int interval=target==_node.LocalId?100:8;_timer.Change(interval,interval);
             if(target==_node.LocalId)
             {
                 RestoreParking();
+                _lastLocalInputSequence=checked(++_inputSequence);
                 NativeMethods.MoveCursor(Left+x,Top+y);
+                ObserveLocalPointer(Left+x,Top+y);
                 _localReturnPoint=null;
                 foreach(var key in _physicalKeys)NativeMethods.InjectKey(key.Key,key.Value.Scan,false,key.Value.Extended);
                 foreach(int button in _physicalButtons)if(!(nativeDrag||fileDrag)||button!=1)InjectButton(button,false);
@@ -366,13 +412,16 @@ internal sealed class InputRouter : IDisposable
     }
     private void RestoreParking(){_parkController=Guid.Empty;_parking.Hide();}
     internal void DragStarted(){lock(_gate)_dragStarting=false;}
-    internal void FinishFileDrag()
+    internal bool UsesSessionFileDrag(Guid id){lock(_gate)return _fileDragId==id&&_fileDragSessionProtocol;}
+    internal void FinishFileDrag(bool cancelNativeSource=true)
     {
         lock(_gate)
         {
             var source=_fileDragSource;
+            bool sessionOwnsNativeButton=_localSourcePress==_fileDragId&&_localSourcePress!=Guid.Empty;
             _fileDragSource=Guid.Empty;_fileDragId=Guid.Empty;_dropPending=false;
-            if(source==_node.LocalId&&_active!=_node.LocalId)TryCancelSourceDrag();
+            _fileDragSessionProtocol=false;
+            if(cancelNativeSource&&!sessionOwnsNativeButton&&source==_node.LocalId&&_active!=_node.LocalId)TryCancelSourceDrag();
         }
     }
     private void CancelPendingDrop()
@@ -383,6 +432,57 @@ internal sealed class InputRouter : IDisposable
     internal bool HasHeldRemoteSource(Guid peer,Guid id)
     {
         lock(_gate)return _heldSourceOwner==peer&&_heldSourceId==id&&_receivedButtons.Contains(1);
+    }
+    internal bool CanCaptureSessionSource(Guid peer,Guid id)
+    {
+        lock(_gate)return HasHeldRemoteSource(peer,id)||_owner==peer&&_receivedButtons.Contains(1);
+    }
+    internal void ForgetSessionSource(Guid peer,Guid id,bool releaseNativeButton=false)
+    {
+        lock(_gate)
+        {
+            if(_heldSourceOwner!=peer||_heldSourceId!=id)return;
+            _heldSourceOwner=Guid.Empty;_heldSourceId=Guid.Empty;
+            _heldSessionSource=false;_heldSessionCancelPending=false;
+            if(_receivedButtons.Remove(1)&&releaseNativeButton)InjectButton(1,true);
+        }
+    }
+    internal void ReleaseSessionSourceButton(Guid id)
+    {
+        lock(_gate)
+        {
+            if(_localSourcePress!=id)return;
+            _localSourceEnded=true;
+            if(_leftDown)return;
+            // This UP matches the original source press which the file gesture
+            // retained. The bound source OLE loop has already acknowledged exit.
+            if((NativeMethods.GetAsyncKeyState(1)&0x8000)!=0)InjectButton(1,true);
+            _localSourcePress=Guid.Empty;_localSourceEnded=false;
+        }
+    }
+    internal void ReleaseSourceButtonsAfterExit()
+    {
+        lock(_gate)
+        {
+            if(_localSourcePress!=Guid.Empty)ReleaseSessionSourceButton(_localSourcePress);
+            if(_heldSessionSource)ForgetSessionSource(_heldSourceOwner,_heldSourceId,releaseNativeButton:true);
+        }
+    }
+    internal FileDragReleaseSnapshot? CurrentFileDragSnapshot(Guid sessionId,Guid target)
+    {
+        lock(_gate)
+        {
+            if(_fileDragId!=sessionId||_active!=target)return null;
+            int x=(int)Math.Round(_x),y=(int)Math.Round(_y);
+            long sequence=_inputSequence;
+            if(target==_node.LocalId)
+            {
+                if(NativeMethods.GetCursorPos(out var point)){x=point.X-Left;y=point.Y-Top;}
+                sequence=_lastLocalInputSequence;
+            }
+            var device=target==_node.LocalId?_node.LocalDevice:_node.RemoteDevice(target);
+            return new(sessionId,target,x,y,sequence,device?.GeometryId??Guid.Empty,_node.LocalDevice.InputEpochId);
+        }
     }
     internal void FinishCapturedSource(Guid peer,Guid id)
     {
@@ -417,19 +517,40 @@ internal sealed class InputRouter : IDisposable
             else CancelHeldRemoteSourceLocked();
         }
     }
-    internal bool PositionFileDrop(Guid peer,int x,int y)
+    private void ObserveLocalPointer(int x,int y)
+    {
+        _localPointer=new NativeMethods.Point{X=x,Y=y};
+        LocalPointerMoved?.Invoke(x,y);
+    }
+    internal bool CanDropFile(Guid peer,int x,int y,long sequence=0,Guid geometry=default)
     {
         lock(_gate)
         {
             if(_paused||_active!=_node.LocalId||(peer==_node.LocalId?!_dropPending:_owner!=peer)
                 ||x<0||x>=Width||y<0||y>=Height)return false;
-            NativeMethods.MoveCursor(Left+x,Top+y);
-            return NativeMethods.GetCursorPos(out var actual)&&Math.Abs(actual.X-(Left+x))<=1&&Math.Abs(actual.Y-(Top+y))<=1;
+            if(sequence>0)
+            {
+                long latest=peer==_node.LocalId?_lastLocalInputSequence:_incomingSequences.TryGetValue(peer,out var input)?input.Sequence:0;
+                var screen=_node.LocalDevice;
+                if(sequence!=latest||geometry!=screen.GeometryId||screen.Width!=Width||screen.Height!=Height)return false;
+            }
+            // Validate the ordered input position. A delayed drop request never
+            // moves the pointer back or reconstructs a target from old coordinates.
+            return _localPointer is {} actual&&Math.Abs((long)actual.X-(Left+x))<=1&&Math.Abs((long)actual.Y-(Top+y))<=1;
         }
     }
     private void CancelHeldRemoteSourceLocked()
     {
         if(_heldSourceOwner==Guid.Empty)return;
+        if(_heldSessionSource)
+        {
+            if(!_heldSessionCancelPending)
+            {
+                _heldSessionCancelPending=true;
+                SessionSourceCancelRequested?.Invoke(_heldSourceOwner,_heldSourceId);
+            }
+            return;
+        }
         _heldSourceOwner=Guid.Empty;
         _heldSourceId=Guid.Empty;
         _receivedButtons.Remove(1);
@@ -480,6 +601,16 @@ internal sealed class InputRouter : IDisposable
     {
         lock(_gate)
         {
+            if(m.Kind is "enter" or "leave" or "move" or "button" or "key" or "wheel" or "yield"
+                &&_node.RemoteDevice(peer) is {FileDragProtocol:FileDragMessage.CurrentVersion} controller)
+            {
+                Guid scope=controller.InputEpochId;
+                if(m.InputSequence<=0)throw new InvalidDataException("输入缺少序号。");
+                if(_incomingSequences.TryGetValue(peer,out var previous)&&previous.Scope==scope&&m.InputSequence<=previous.Sequence)return;
+                if((!_incomingSequences.TryGetValue(peer,out previous)||previous.Scope!=scope)&&m.Kind is not ("enter" or "yield"))
+                    throw new InvalidDataException("新的输入实例必须先进入屏幕。");
+                _incomingSequences[peer]=(scope,m.InputSequence);
+            }
             if(m.Kind=="yield") { if(_active==peer)ReturnLocalLocked(); return; }
             if(_paused)return;
             if(m.Kind=="keepalive"&&_parkController==peer){_parkHeartbeat=DateTime.UtcNow;return;}
@@ -492,6 +623,7 @@ internal sealed class InputRouter : IDisposable
                 RestoreParking();
                 _owner=peer;_lastIncoming=DateTime.UtcNow;
                 NativeMethods.MoveCursor(Left+Math.Clamp(m.X,0,Width-1),Top+Math.Clamp(m.Y,0,Height-1));
+                ObserveLocalPointer(Left+Math.Clamp(m.X,0,Width-1),Top+Math.Clamp(m.Y,0,Height-1));
                 return;
             }
             if(_owner!=peer)return;
@@ -500,16 +632,27 @@ internal sealed class InputRouter : IDisposable
             {
                 case "keepalive":break;
                 case "leave":
-                    if(m.Flags==3&&m.Id!=Guid.Empty&&_node.SupportsCaptureAfterCrossing(peer)&&_receivedButtons.Contains(1))
+                    bool typedSource=m.FileGesture is {PreserveSource:true} source&&source.SourceId==_node.LocalId
+                        &&_node.SupportsFileDragProtocol(peer)&&_receivedButtons.Contains(1);
+                    if(typedSource)
+                    {
+                        _heldSourceOwner=peer;_heldSourceId=m.FileGesture!.SessionId;
+                        _heldSessionSource=true;_heldSessionCancelPending=false;
+                        SessionSourceHeld?.Invoke(peer,_heldSourceId);
+                    }
+                    else if(m.Flags==3&&m.Id!=Guid.Empty&&_node.SupportsCaptureAfterCrossing(peer)&&_receivedButtons.Contains(1))
                     {_heldSourceOwner=peer;_heldSourceId=m.Id;}
-                    bool preserve=(m.Flags is 2 or 3)&&_heldSourceOwner==peer;
+                    bool preserve=(typedSource||m.Flags is 2 or 3)&&_heldSourceOwner==peer;
                     if(!preserve){CancelHeldRemoteSourceLocked();CancelDragRequested?.Invoke();}
                     ReleaseReceivedLocked(preserve);_owner=Guid.Empty;
                     _parkController=peer;_parkHeartbeat=DateTime.UtcNow;
-                    if(m.Flags!=3||!preserve)ParkCursor();
+                    if(!typedSource&&(m.Flags!=3||!preserve))ParkCursor();
                     _log("收到离开消息：被控端进入光标隐藏状态。");
                     break;
-                case "move":NativeMethods.MoveCursor(Left+Math.Clamp(m.X,0,Width-1),Top+Math.Clamp(m.Y,0,Height-1));break;
+                case "move":
+                    NativeMethods.MoveCursor(Left+Math.Clamp(m.X,0,Width-1),Top+Math.Clamp(m.Y,0,Height-1));
+                    ObserveLocalPointer(Left+Math.Clamp(m.X,0,Width-1),Top+Math.Clamp(m.Y,0,Height-1));
+                    break;
                 case "key":
                     if(m.X is <1 or >254||m.Y is <0 or >65535||m.Flags is <0 or >3)throw new InvalidOperationException("远端键盘事件无效");
                     if((m.Flags&1)==0)_receivedKeys.Add(m.X);else _receivedKeys.Remove(m.X);
@@ -517,7 +660,14 @@ internal sealed class InputRouter : IDisposable
                 case "button":
                     if(m.Data is <1 or >5||m.Flags is <0 or >1)throw new InvalidOperationException("远端鼠标事件无效");
                     bool up=m.Flags==1;
-                    if(m.Data==1&&up&&_heldSourceOwner==peer){_heldSourceOwner=Guid.Empty;_heldSourceId=Guid.Empty;}
+                    if(m.Data==1&&!up&&_heldSessionCancelPending)
+                    {
+                        _heldSourceOwner=Guid.Empty;_heldSourceId=Guid.Empty;
+                        _heldSessionSource=false;_heldSessionCancelPending=false;
+                        _receivedButtons.Remove(1);
+                    }
+                    if(m.Data==1&&up&&_heldSourceOwner==peer)
+                    {_heldSourceOwner=Guid.Empty;_heldSourceId=Guid.Empty;_heldSessionSource=false;_heldSessionCancelPending=false;}
                     if(up)_receivedButtons.Remove(m.Data);else _receivedButtons.Add(m.Data);
                     try{InjectButton(m.Data,up);}
                     finally{if(m.Data==1)RemoteLeftChanged?.Invoke(!up);}
@@ -539,7 +689,7 @@ internal sealed class InputRouter : IDisposable
         }
         foreach(int button in _receivedButtons.ToArray())
         {
-            if(preserveLeft&&button==1)continue;
+            if((preserveLeft||_heldSessionSource)&&button==1)continue;
             _receivedButtons.Remove(button);
             try{InjectButton(button,true);}catch(Exception ex){_log(ex.Message);}
         }
@@ -547,13 +697,21 @@ internal sealed class InputRouter : IDisposable
         if(!preserveLeft)RemoteLeftChanged?.Invoke(false);
     }
     internal void SendOrdered(Guid peer,ControlMessage message){lock(_gate){FlushMoveLocked();Queue(peer,message);}}
-    private void Queue(Guid peer,ControlMessage message)
+    private long Queue(Guid peer,ControlMessage message)
     {
+        if(message.Kind is "enter" or "leave" or "move" or "button" or "key" or "wheel" or "yield")
+        {
+            message=message with {InputSequence=checked(++_inputSequence)};
+            if(message.FileGesture==null&&_fileDragId!=Guid.Empty)
+                message=message with {FileGesture=new FileDragInput(_fileDragId,_fileDragSource)};
+        }
         if(!_outbox.Writer.TryWrite((peer,message)))
         {
             _log("输入队列已满，已停止远程控制以避免粘键。");
             ReturnLocalLocked(notifyPeer:false);
+            return 0;
         }
+        return message.InputSequence;
     }
     private void FlushMoveLocked(){if(_move is {} m){Queue(m.Peer,m.Message);_move=null;}}
     private void Tick(object? state)

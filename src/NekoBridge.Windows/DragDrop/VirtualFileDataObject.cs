@@ -18,12 +18,14 @@ internal sealed class VirtualFileDataObject : IDataObject, IDataObjectAsyncCapab
     private readonly FileEntry[] entries;
     private readonly RemoteFileCache cache;
     private readonly Action<string> reportCopyFailure;
+    private readonly Action<NativeCopyResult>? completed;
     private readonly object gate = new();
     private bool asynchronous = true;
     private GCHandle operation;
-    internal VirtualFileDataObject(FileOffer offer, RemoteFileCache cache, Action<string> reportCopyFailure)
+    private bool terminal;
+    internal VirtualFileDataObject(FileOffer offer, RemoteFileCache cache, Action<string> reportCopyFailure, Action<NativeCopyResult>? completed = null)
     {
-        this.cache = cache; this.reportCopyFailure = reportCopyFailure; entries = offer.Entries.ToArray();
+        this.cache = cache; this.reportCopyFailure = reportCopyFailure; this.completed = completed; entries = offer.Entries.ToArray();
         if (entries.Length == 0 || entries.Length > 100000) throw new InvalidDataException("Invalid file offer item count.");
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var indices = new HashSet<int>();
@@ -48,6 +50,7 @@ internal sealed class VirtualFileDataObject : IDataObject, IDataObjectAsyncCapab
         if (format.dwAspect != DVASPECT.DVASPECT_CONTENT || format.ptd != IntPtr.Zero) return OleNative.FormatError;
         if (format.cfFormat == Contents)
         {
+            lock (gate) { if (terminal) return unchecked((int)0x80004004); }
             if ((format.tymed & TYMED.TYMED_ISTREAM) == 0) return OleNative.MediumError;
             return format.lindex >= 0 && format.lindex < entries.Length && !entries[format.lindex].IsDirectory ? 0 : OleNative.IndexError;
         }
@@ -106,13 +109,49 @@ internal sealed class VirtualFileDataObject : IDataObject, IDataObjectAsyncCapab
     public int EnumDAdvise(out IEnumSTATDATA enumerator) { enumerator = null!; return OleNative.NotImpl; }
     public int SetAsyncMode(bool value) { lock (gate) asynchronous = value; return 0; }
     public int GetAsyncMode(out bool value) { lock (gate) value = asynchronous; return 0; }
-    public int StartOperation(IBindCtx? context) { lock (gate) { if (!operation.IsAllocated) operation = GCHandle.Alloc(this); } return 0; }
+    public int StartOperation(IBindCtx? context)
+    {
+        lock (gate)
+        {
+            if (terminal) return unchecked((int)0x80004004);
+            if (!operation.IsAllocated) operation = GCHandle.Alloc(this);
+        }
+        return 0;
+    }
     public int InOperation(out bool value) { lock (gate) value = operation.IsAllocated; return 0; }
     public int EndOperation(int result, IBindCtx? context, uint effects)
     {
-        lock (gate) { if (operation.IsAllocated) operation.Free(); }
-        if (result < 0) reportCopyFailure("目标程序异步提取文件失败：0x" + result.ToString("X8"));
+        Complete(new NativeCopyResult(result, effects, true), reportFailure: true);
         return 0;
     }
-    internal void Abort() { lock (gate) { if (operation.IsAllocated) operation.Free(); } cache.Dispose(); }
+    internal void CompleteSynchronous(uint effects) => Complete(new NativeCopyResult(0, effects, false), synchronousOnly: true);
+    internal void Abort()
+    {
+        cache.Abort();
+        Complete(new NativeCopyResult(unchecked((int)0x80004004), 0, false));
+    }
+    private void Complete(NativeCopyResult result, bool synchronousOnly = false, bool reportFailure = false)
+    {
+        lock (gate)
+        {
+            if (terminal || (synchronousOnly && operation.IsAllocated)) return;
+            terminal = true;
+            if (operation.IsAllocated) operation.Free();
+        }
+        cache.Dispose();
+        if (reportFailure && result.HResult < 0)
+        {
+            try { reportCopyFailure("目标程序异步提取文件失败：0x" + result.HResult.ToString("X8")); }
+            catch { /* Logging must not prevent completion notification. */ }
+        }
+        try
+        {
+            completed?.Invoke(result);
+        }
+        catch (Exception ex)
+        {
+            try { reportCopyFailure("复制结果回调失败：" + ex.Message); }
+            catch { /* Never unwind an OLE completion callback. */ }
+        }
+    }
 }

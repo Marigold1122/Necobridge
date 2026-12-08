@@ -17,6 +17,18 @@ internal static class Program
 {
     [STAThread] static int Main(string[] args)
     {
+        if(args.Length>0&&args[0]==DesktopDragWorker.Argument)return DesktopDragWorker.Run(args);
+        Console.OutputEncoding=System.Text.Encoding.UTF8;
+        if (Array.IndexOf(args,"--drag-session-state-only")>=0)
+        {
+            try{GestureStateSmoke.Check();return 0;}
+            catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+        }
+        if (Array.IndexOf(args,"--file-drag-protocol-only")>=0)
+        {
+            try{CheckDragProtocol().GetAwaiter().GetResult();return 0;}
+            catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+        }
         if (args.Length>0&&args[0]==DesktopDragCapture.Argument) return DesktopDragCapture.RunWorker(args);
         if (args.Length==2&&args[0]==ElevatedDragSmoke.FixtureArgument)
             return ElevatedDragSmoke.RunFixture(args[1]);
@@ -34,6 +46,26 @@ internal static class Program
             catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
         if (Array.IndexOf(args,"--local-data-only")>=0) return CheckLocalData();
+        if (Array.IndexOf(args,"--real-desktop-source-only")>=0)
+        {
+            try{DesktopSourceSmoke.Check().GetAwaiter().GetResult();return 0;}
+            catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+        }
+        if (Array.IndexOf(args,"--explorer-source-return")>=0)
+        {
+            try
+            {
+                CheckSameIntegritySource(true,realExplorer:true).GetAwaiter().GetResult();
+                CheckSameIntegritySource(true,remoteOrigin:true,realExplorer:true).GetAwaiter().GetResult();
+                return 0;
+            }
+            catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+        }
+        if (Array.IndexOf(args,"--explorer-source-cancel")>=0)
+        {
+            try{CheckSameIntegritySource(false,realExplorer:true,cancelSource:true).GetAwaiter().GetResult();return 0;}
+            catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+        }
         if (Array.IndexOf(args,"--same-integrity-source-only")>=0)
         {
             try
@@ -55,11 +87,12 @@ internal static class Program
         using var watchdog=new System.Threading.Timer(_=>{if(restoreCursor){NekoBridge.Windows.Input.NativeMethods.InjectMouse(0,0,4);NekoBridge.Windows.Input.NativeMethods.MoveCursor(originalCursor.X,originalCursor.Y);}Console.Error.WriteLine("FAIL native smoke exceeded 10s; mouse released");Environment.Exit(2);},null,10000,Timeout.Infinite);
         string root=Path.Combine(Path.GetTempPath(),"NekoBridge-NativeSmoke-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
-        try{Run(root,Array.IndexOf(args,"--shell-only")>=0,Array.IndexOf(args,"--receiver-only")>=0).GetAwaiter().GetResult();Console.WriteLine("NATIVE DATA OBJECT SMOKE PASSED");return 0;}
+        try{Run(root,Array.IndexOf(args,"--shell-only")>=0,Array.IndexOf(args,"--receiver-only")>=0,explorerTarget:Array.IndexOf(args,"--explorer-target-only")>=0,
+            desktopTarget:Array.IndexOf(args,"--real-desktop-target-only")>=0).GetAwaiter().GetResult();Console.WriteLine("NATIVE DATA OBJECT SMOKE PASSED");return 0;}
         catch(Exception ex){Console.Error.WriteLine(ex.ToString());return 1;}
         finally{if(restoreCursor){NekoBridge.Windows.Input.NativeMethods.InjectMouse(0,0,4);NekoBridge.Windows.Input.NativeMethods.MoveCursor(originalCursor.X,originalCursor.Y);}Directory.Delete(root,true);}
     }
-    static async Task CheckSameIntegritySource(bool returnToSource,bool remoteOrigin=false)
+    static async Task CheckSameIntegritySource(bool returnToSource,bool remoteOrigin=false,bool realExplorer=false,bool cancelSource=false)
     {
         if(!DragSourceAccess.Elevated||NativeDragBridge.SystemLeftDown)
             throw new InvalidOperationException("Run on a high-integrity desktop with the mouse idle");
@@ -81,11 +114,14 @@ internal static class Program
             router.SetLayout(new[]{node.LocalId,peer.LocalId});
         }
         using var bridge=new NativeDragBridge(node,Console.WriteLine);
-        string file=Path.GetTempFileName();
+        string? explorerRoot=realExplorer?Path.Combine(Path.GetTempPath(),"NekoBridge-ExplorerSmoke-"+Guid.NewGuid().ToString("N")):null;
+        if(explorerRoot!=null)Directory.CreateDirectory(explorerRoot);
+        string file=explorerRoot!=null?Path.Combine(explorerRoot,"NekoBridge-probe.txt"):Path.GetTempFileName();
+        if(realExplorer)File.WriteAllText(file,"NekoBridge real Explorer source integrity check");
         NekoBridge.Windows.Input.NativeMethods.GetCursorPos(out var original);
         try
         {
-            await CaptureSmoke.Run(file,true,async(point,ct)=>
+            async Task CaptureAndReturn(NekoBridge.Windows.Input.NativeMethods.Point point,CancellationToken ct)
             {
                 Guid dragId=Guid.Empty;
                 var handle=typeof(InputRouter).GetMethod("HandlePhysical",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
@@ -134,13 +170,25 @@ internal static class Program
                         ||!NativeDragBridge.SystemLeftDown||router.ActiveId!=node.LocalId)
                         throw new IOException("Return did not resume the original drag");
                     int releases=0;
-                    void Released(Guid session,Guid target,int x,int y){if(session==dragId&&target==node.LocalId)releases++;}
+                    void Released(FileDragReleaseSnapshot snapshot){if(snapshot.SessionId==dragId&&snapshot.TargetId==node.LocalId)releases++;}
                     router.FileDragReleased+=Released;
                     if((bool)handle.Invoke(router,[new PhysicalInput("button",Data:1,Flags:1)])!||releases!=1)
                         throw new IOException("Release on the source was not passed through to Windows");
                     router.FileDragReleased-=Released;
                 }
-            },shellData:true,returnToSource:returnToSource).WaitAsync(TimeSpan.FromSeconds(8));
+            }
+            void CancelOriginal()
+            {
+                Guid stale=Guid.NewGuid();bridge.BindSource(stale,node.LocalId);
+                bridge.ObserveSourcePress();
+                if(bridge.EndSource(stale,node.LocalId,false))throw new IOException("An earlier press retained the next gesture's native capture");
+                Guid session=Guid.NewGuid();bridge.BindSource(session,node.LocalId);
+                if(bridge.EndSource(Guid.NewGuid(),node.LocalId,false)||bridge.EndSource(session,Guid.NewGuid(),false)
+                    ||!bridge.EndSource(session,node.LocalId,false)||bridge.EndSource(session,node.LocalId,false))
+                    throw new IOException("A foreign or repeated source cleanup affected the original native drag");
+            }
+            await (realExplorer?ExplorerSmoke.Run(file,CaptureAndReturn,cancelSource?CancelOriginal:null)
+                :CaptureSmoke.Run(file,true,CaptureAndReturn,shellData:true,returnToSource:returnToSource)).WaitAsync(TimeSpan.FromSeconds(10));
             Console.WriteLine("PASS elevated desktop Shell capture and source file access");
             if(returnToSource)Console.WriteLine($"PASS original Shell drag drops after returning to the {(remoteOrigin?"controlled":"controller")} source");
         }
@@ -148,6 +196,7 @@ internal static class Program
         {
             NekoBridge.Windows.Input.NativeMethods.SetCursorPos(original.X,original.Y);
             File.Delete(file);
+            if(explorerRoot!=null)Directory.Delete(explorerRoot);
         }
     }
     static async Task CheckHandoffInput()
@@ -157,6 +206,64 @@ internal static class Program
         using var router=new NekoBridge.Windows.Input.InputRouter(node,Console.WriteLine);
         await router.Ready.WaitAsync(TimeSpan.FromSeconds(2));
         HandoffInputSmoke.Check(router,node.LocalId,Guid.NewGuid());
+    }
+    static async Task CheckDragProtocol()
+    {
+        ProtocolSmoke.Check();
+        using var first=Identity("DragProtocol-A");using var second=Identity("DragProtocol-B");
+        var firstSettings=new AppSettings{Port=Port()};var secondSettings=new AppSettings{Port=Port()};
+        await using var controller=new BridgeNode(firstSettings,first,()=>{});
+        await using var target=new BridgeNode(secondSettings,second,()=>{});
+        int width=NekoBridge.Windows.Input.NativeMethods.GetSystemMetrics(78),height=NekoBridge.Windows.Input.NativeMethods.GetSystemMetrics(79);
+        controller.LocalDevice=controller.LocalDevice with {Width=width,Height=height,FileDragProtocol=1,GeometryId=Guid.NewGuid(),InputEpochId=Guid.NewGuid()};
+        target.LocalDevice=target.LocalDevice with {Width=width,Height=height,FileDragProtocol=1,GeometryId=Guid.NewGuid(),InputEpochId=Guid.NewGuid()};
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await controller.StartAsync(timeout.Token);await target.StartAsync(timeout.Token);target.PairingEnabled=true;
+        await controller.ConnectAsync($"127.0.0.1:{secondSettings.Port}",target.PairingKey,timeout.Token);
+        await ProtocolSmoke.Wire(controller,target,timeout.Token);
+        await ProtocolSmoke.Input(controller,target,timeout.Token);
+        using var diagnosticTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await DiagnosticExchangeSmoke.Check(controller,target,diagnosticTimeout.Token);
+        using var healthTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await DragHealthSmoke.Check(controller,healthTimeout.Token);
+        using var legacyIdentity=Identity("DragProtocol-Legacy");
+        var legacySettings=new AppSettings{Port=Port()};
+        await using var legacy=new BridgeNode(legacySettings,legacyIdentity,()=>{});
+        legacy.LocalDevice=legacy.LocalDevice with {Width=width,Height=height,DropOnRelease=true,CaptureAfterCrossing=true};
+        using var compatibilityTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await legacy.StartAsync(compatibilityTimeout.Token);legacy.PairingEnabled=true;
+        await controller.ConnectAsync($"127.0.0.1:{legacySettings.Port}",legacy.PairingKey,compatibilityTimeout.Token);
+        await ProtocolSmoke.Compatibility(controller,target,legacy,compatibilityTimeout.Token);
+        using var nativeTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        await CoordinatorSmoke.Check(controller,target,nativeTimeout.Token);
+        using var sourceTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await SourceCoordinatorSmoke.Check(controller,target,sourceTimeout.Token);
+        using var sourceRaceTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await SourceCoordinatorSmoke.Check(controller,target,sourceRaceTimeout.Token,immediateRelease:true);
+        using var heartbeatTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await SourceCoordinatorSmoke.Check(controller,target,heartbeatTimeout.Token,heartbeatFailure:true);
+        using var shutdownTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await SourceCoordinatorSmoke.Check(controller,target,shutdownTimeout.Token,shutdown:true);
+        using var acceptedDisconnectTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await SourceCoordinatorSmoke.Check(controller,target,acceptedDisconnectTimeout.Token,disconnectAccepted:true);
+        using var thirdIdentity=Identity("DragProtocol-Source");
+        var thirdSettings=new AppSettings{Port=Port()};
+        await using var source=new BridgeNode(thirdSettings,thirdIdentity,()=>{});
+        source.LocalDevice=source.LocalDevice with {Width=width,Height=height,DropOnRelease=true,CaptureAfterCrossing=true,FileDragProtocol=1,GeometryId=Guid.NewGuid(),InputEpochId=Guid.NewGuid()};
+        using var controllerTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await source.StartAsync(controllerTimeout.Token);source.PairingEnabled=true;
+        await controller.ConnectAsync($"127.0.0.1:{thirdSettings.Port}",source.PairingKey,controllerTimeout.Token);
+        await CoordinatorSmoke.Check(controller,target,controllerTimeout.Token,source);
+        using var ordinaryTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await CoordinatorSmoke.Check(controller,target,ordinaryTimeout.Token,source,filesFound:false);
+        using var ordinaryEarlyTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await CoordinatorSmoke.Check(controller,target,ordinaryEarlyTimeout.Token,source,filesFound:false,releaseBeforeIdentification:true);
+        using var reconnectTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await CoordinatorSmoke.Check(controller,target,reconnectTimeout.Token,source,loseAcceptance:true);
+        using var extractionFailureTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await CoordinatorSmoke.Check(controller,target,extractionFailureTimeout.Token,source,failExtraction:true);
+        using var unknownResultTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await CoordinatorSmoke.Check(controller,target,unknownResultTimeout.Token,source,loseAcceptance:true,resetTargetResults:true);
     }
     static int CheckLocalData()
     {
@@ -178,7 +285,7 @@ internal static class Program
         }
         finally{Directory.Delete(root,true);}
     }
-    static async Task Run(string root,bool shellOnly,bool receiverOnly,bool elevatedDrag=false)
+    static async Task Run(string root,bool shellOnly,bool receiverOnly,bool elevatedDrag=false,bool explorerTarget=false,bool desktopTarget=false)
     {
         using var certA=Identity("NativeSmoke-A");using var certB=Identity("NativeSmoke-B");
         var sa=new AppSettings{DeviceName="A",Port=Port()};var sb=new AppSettings{DeviceName="B",Port=Port()};
@@ -201,19 +308,45 @@ internal static class Program
         });
         if(sourceAccessCalls!=1)throw new IOException("Manifest did not use the source access scope");
         using var cache=new RemoteFileCache(a,b.LocalId,offer.Id,Console.WriteLine);
-        var data=new VirtualFileDataObject(offer,cache,Console.WriteLine);
+        int completionCount=0;
+        var extractionEnded=new TaskCompletionSource<NativeCopyResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var data=new VirtualFileDataObject(offer,cache,Console.WriteLine,result=>{Interlocked.Increment(ref completionCount);extractionEnded.TrySetResult(result);});
         var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread=new Thread(()=>{try{CheckNative(data,bytes,root);done.SetResult();}catch(Exception ex){done.SetException(ex);}});
         thread.SetApartmentState(ApartmentState.STA);thread.Start();await done.Task.WaitAsync(deadline.Token);
+        string cachedPath=await cache.Get(offer.Entries[0]);
+        Marshal.ThrowExceptionForHR(data.StartOperation(null));
+        data.EndOperation(0,null,1);
+        data.EndOperation(unchecked((int)0x80004005),null,0);
+        var ended=await extractionEnded.Task.WaitAsync(deadline.Token);
+        if(!ended.Succeeded||!ended.Asynchronous||completionCount!=1||data.StartOperation(null)>=0)
+            throw new IOException("Extraction completion was duplicated or its data object was reused");
+        while(Directory.Exists(Path.GetDirectoryName(cachedPath)))await Task.Delay(5,deadline.Token);
+        Console.WriteLine("PASS extraction ends once and removes its downloaded cache without waiting for garbage collection");
+        using(var retained=b.RetainOffer(offer.Id))
+        {
+            b.RetireOffer(offer.Id);
+            if((await a.GetOfferAsync(b.LocalId,offer.Id,deadline.Token)).Id!=offer.Id)
+                throw new IOException("Ending the gesture removed the accepted copy's authorization");
+            await using var retainedFile=await a.OpenRemoteFileAsync(b.LocalId,offer.Id,0,deadline.Token);
+            using var contents=new MemoryStream();await retainedFile.CopyToAsync(contents,deadline.Token);
+            if(!contents.ToArray().AsSpan().SequenceEqual(bytes))throw new IOException("Retained copy could not read the original file");
+        }
+        try{await a.GetOfferAsync(b.LocalId,offer.Id,deadline.Token);throw new Exception("Released copy authorization was still usable");}
+        catch(IOException){}
+        Console.WriteLine("PASS a copy retains file authorization after the gesture retires it; final release rejects new reads");
         if(Volatile.Read(ref sourceAccessCalls)<3)throw new IOException("Stream open or final validation bypassed the source access scope");
         if(!File.Exists(source)||!Convert.ToHexString(File.ReadAllBytes(source)).Equals(Convert.ToHexString(bytes)))throw new Exception("Source changed");
         string folder=Path.Combine(root,"tree");Directory.CreateDirectory(Path.Combine(folder,"nested"));Directory.CreateDirectory(Path.Combine(folder,"empty"));
         File.WriteAllBytes(Path.Combine(folder,"nested","payload.txt"),bytes);
+        Directory.CreateDirectory(Path.Combine(folder,"目录"));
+        File.WriteAllBytes(Path.Combine(folder,"目录","中文 空格.txt"),bytes);
         string zero=Path.Combine(root,"zero.txt");File.WriteAllBytes(zero,Array.Empty<byte>());
         var directoryOffer=b.CreateOffer(a.LocalId,new[]{folder,zero},DragSourceAccess.WithDesktopFileAccess);
         using var directoryCache=new RemoteFileCache(a,b.LocalId,directoryOffer.Id,Console.WriteLine);
         var directoryData=new VirtualFileDataObject(directoryOffer,directoryCache,Console.WriteLine);
-        var expectedTree=new Dictionary<string,byte[]?>{{"tree",null},{"tree/nested",null},{"tree/empty",null},{"tree/nested/payload.txt",bytes},{"zero.txt",Array.Empty<byte>()}};
+        var expectedTree=new Dictionary<string,byte[]?>{{"tree",null},{"tree/nested",null},{"tree/empty",null},{"tree/nested/payload.txt",bytes},
+            {"tree/目录",null},{"tree/目录/中文 空格.txt",bytes},{"zero.txt",Array.Empty<byte>()}};
         var reverseOffer=a.CreateOffer(b.LocalId,new[]{folder,zero},DragSourceAccess.WithDesktopFileAccess);
         using var reverseCache=new RemoteFileCache(b,a.LocalId,reverseOffer.Id,Console.WriteLine);
         var reverseData=new VirtualFileDataObject(reverseOffer,reverseCache,Console.WriteLine);
@@ -238,7 +371,7 @@ internal static class Program
         Console.WriteLine("PASS paired TLS and Windows Shell copy in both directions; nested and empty directories, multi-select, zero-byte file; sources unchanged");
         if(shellOnly)return;
         using var bridge=new NativeDragBridge(a,Console.WriteLine);
-        if(!receiverOnly)
+        if(!receiverOnly&&!explorerTarget&&!desktopTarget)
         {
         await CaptureSmoke.Check(bridge,source).WaitAsync(TimeSpan.FromSeconds(10));
         await CaptureSmoke.Check(bridge,source,true).WaitAsync(TimeSpan.FromSeconds(10));
@@ -258,7 +391,74 @@ internal static class Program
         using var router=new NekoBridge.Windows.Input.InputRouter(a,Console.WriteLine);
         await router.Ready.WaitAsync(TimeSpan.FromSeconds(2));
         router.RemoteLeftChanged+=bridge.UpdateRemoteButton;
+        router.LocalPointerMoved+=bridge.UpdatePointer;
         router.CancelDragRequested+=bridge.CancelRemoteDrag;
+        if(desktopTarget)
+        {
+            string name="NekoBridge-DesktopTarget-"+Guid.NewGuid().ToString("N");
+            string ownSource=Path.Combine(root,name);
+            Directory.CreateDirectory(Path.Combine(ownSource,"目录"));Directory.CreateDirectory(Path.Combine(ownSource,"empty"));
+            File.WriteAllBytes(Path.Combine(ownSource,"目录","中文 空格.txt"),bytes);
+            File.WriteAllBytes(Path.Combine(ownSource,"zero.txt"),Array.Empty<byte>());
+            var desktopOffer=b.CreateOffer(a.LocalId,new[]{ownSource},DragSourceAccess.WithDesktopFileAccess);
+            var desktopExpected=new Dictionary<string,byte[]?>{{name,null},{name+"/目录",null},{name+"/empty",null},
+                {name+"/目录/中文 空格.txt",bytes},{name+"/zero.txt",Array.Empty<byte>()}};
+            foreach(bool separateAgent in new[]{false,true})
+                await DesktopSourceSmoke.Target(bridge,router,b.LocalId,desktopOffer.Id,name,desktopExpected,separateAgent);
+            if(!File.ReadAllBytes(Path.Combine(ownSource,"目录","中文 空格.txt")).AsSpan().SequenceEqual(bytes)
+                ||!File.Exists(Path.Combine(ownSource,"zero.txt")))throw new IOException("Desktop target drop changed the source");
+            return;
+        }
+        if(explorerTarget)
+        {
+            string destination=Path.Combine(root,"NekoBridge-ExplorerSmoke-target");
+            Directory.CreateDirectory(destination);
+            await ExplorerSmoke.Drop(bridge,router,b.LocalId,directoryOffer.Id,destination,expectedTree);
+            return;
+        }
+        await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-early-release"),expectedTree,false,releaseBeforeCommit:true);
+        await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-final-target"),expectedTree,false,releaseDuringMove:true);
+        await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-async-copy"),expectedTree,false,asyncCopy:true);
+        using(var preparedBridge=new NativeDragBridge(Console.WriteLine))
+        {
+            router.RemoteLeftChanged+=preparedBridge.UpdateRemoteButton;router.LocalPointerMoved+=preparedBridge.UpdatePointer;router.CancelDragRequested+=preparedBridge.CancelRemoteDrag;
+            try
+            {
+                await NativeDropSmoke.Check(preparedBridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-prepared-agent"),expectedTree,true,
+                    preparedOffer:directoryOffer,openFile:(entry,token)=>a.OpenRemoteFileAsync(b.LocalId,directoryOffer.Id,entry.Index,token));
+                Console.WriteLine("PASS desktop target adapter reuses native drag/cache/stream with prepared metadata and content access, without creating a BridgeNode");
+                await NativeDropSmoke.Check(preparedBridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-desktop-worker"),expectedTree,false,
+                    preparedOffer:directoryOffer,openFile:(entry,token)=>a.OpenRemoteFileAsync(b.LocalId,directoryOffer.Id,entry.Index,token),desktopAgent:true);
+                Console.WriteLine("PASS separate desktop agent process verifies identity and runs actual Shell drop through independent control/content pipes, then exits");
+                await NativeDropSmoke.Check(preparedBridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-worker-exit"),expectedTree,false,
+                    preparedOffer:directoryOffer,openFile:(entry,token)=>a.OpenRemoteFileAsync(b.LocalId,directoryOffer.Id,entry.Index,token),desktopAgent:true,
+                    agentFailure:NativeDropSmoke.AgentFailure.ExitWhileHovering);
+                await NativeDropSmoke.Check(preparedBridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-worker-content-failure"),expectedTree,false,asyncCopy:true,
+                    preparedOffer:directoryOffer,openFile:(entry,token)=>a.OpenRemoteFileAsync(b.LocalId,directoryOffer.Id,entry.Index,token),desktopAgent:true,
+                    agentFailure:NativeDropSmoke.AgentFailure.ContentRead);
+                byte[] interruptedBytes=new byte[1048576];
+                for(int i=0;i<interruptedBytes.Length;i++)interruptedBytes[i]=(byte)(i%251);
+                string interruptedSource=Path.Combine(root,"interrupted.bin");File.WriteAllBytes(interruptedSource,interruptedBytes);
+                var interruptedOffer=b.CreateOffer(a.LocalId,new[]{interruptedSource},DragSourceAccess.WithDesktopFileAccess);
+                long interruptedAt=0;
+                async Task<Stream> OpenInterrupted(FileEntry entry,CancellationToken token)
+                    =>new InterruptedFileStream(await a.OpenRemoteFileAsync(b.LocalId,interruptedOffer.Id,entry.Index,token),position=>
+                        {interruptedAt=position;a.Disconnect(b.LocalId);});
+                await NativeDropSmoke.Check(preparedBridge,router,b.LocalId,interruptedOffer.Id,Path.Combine(root,"native-worker-body-disconnect"),
+                    new Dictionary<string,byte[]?>{{"interrupted.bin",interruptedBytes}},false,asyncCopy:true,
+                    preparedOffer:interruptedOffer,openFile:OpenInterrupted,desktopAgent:true,agentFailure:NativeDropSmoke.AgentFailure.ContentDisconnect);
+                if(interruptedAt<=0||interruptedAt>=interruptedBytes.Length||!File.ReadAllBytes(interruptedSource).AsSpan().SequenceEqual(interruptedBytes))
+                    throw new IOException("Actual TLS interruption did not happen during content or changed source data");
+                await a.ConnectAsync($"127.0.0.1:{sb.Port}",null,deadline.Token);
+                Console.WriteLine($"PASS actual paired TLS file channel disconnects after {interruptedAt} of {interruptedBytes.Length} bytes; source is unchanged and control reconnects");
+            }
+            finally{router.RemoteLeftChanged-=preparedBridge.UpdateRemoteButton;router.LocalPointerMoved-=preparedBridge.UpdatePointer;router.CancelDragRequested-=preparedBridge.CancelRemoteDrag;}
+        }
+        await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-integrated-worker-cancel"),expectedTree,true,cancel:true,desktopBridge:true);
+        await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-integrated-worker-copy"),expectedTree,true,desktopBridge:true);
+        await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-worker-early-release"),expectedTree,false,releaseBeforeCommit:true,desktopBridge:true);
+        await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-worker-async-copy"),expectedTree,false,asyncCopy:true,desktopBridge:true);
+        Console.WriteLine("PASS native bridge desktop agent path cancels, re-enters and copies through its normal input callbacks");
         for(int i=0;i<7;i++)
             await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,$"native-cancel-target-{i}"),expectedTree,i%2!=0,true);
         await NativeDropSmoke.Check(bridge,router,b.LocalId,directoryOffer.Id,Path.Combine(root,"native-loop-left-target"),expectedTree,false);

@@ -19,7 +19,7 @@ internal static class OleNative
     [DllImport("kernel32.dll")] internal static extern IntPtr GlobalLock(IntPtr memory);
     [DllImport("kernel32.dll")] internal static extern bool GlobalUnlock(IntPtr memory);
     [DllImport("kernel32.dll")] internal static extern IntPtr GlobalFree(IntPtr memory);
-    [DllImport("user32.dll")] internal static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll", SetLastError = true)] internal static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] internal static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
 }

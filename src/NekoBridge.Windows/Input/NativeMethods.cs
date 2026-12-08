@@ -9,6 +9,12 @@ internal static class NativeMethods
     internal static readonly nuint Marker = 0x4E454B4F;
     internal delegate nint HookProc(int code, nuint message, nint data);
     [StructLayout(LayoutKind.Sequential)] internal struct Point { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)] internal struct GuiThreadInfo
+    {
+        internal int Size, Flags;
+        internal nint Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        internal int Left, Top, Right, Bottom;
+    }
     [StructLayout(LayoutKind.Sequential)] internal struct MouseHook { public Point Position; public uint MouseData; public uint Flags; public uint Time; public nuint ExtraInfo; }
     [StructLayout(LayoutKind.Sequential)] internal struct KeyHook { public uint VirtualKey; public uint ScanCode; public uint Flags; public uint Time; public nuint ExtraInfo; }
     [StructLayout(LayoutKind.Sequential)] internal struct MouseInput { public int Dx; public int Dy; public uint MouseData; public uint Flags; public uint Time; public nuint ExtraInfo; }
@@ -26,7 +32,9 @@ internal static class NativeMethods
     [DllImport("user32.dll", SetLastError=true)] [return:MarshalAs(UnmanagedType.Bool)] internal static extern bool SetCursorPos(int x,int y);
     [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] internal static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] internal static extern nint WindowFromPoint(Point point);
     [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(nint window,out uint processId);
+    [DllImport("user32.dll",SetLastError=true)] internal static extern bool GetGUIThreadInfo(uint thread,ref GuiThreadInfo info);
     [DllImport("user32.dll")] internal static extern nint SetCapture(nint hwnd);
     [DllImport("user32.dll")] internal static extern bool ReleaseCapture();
 

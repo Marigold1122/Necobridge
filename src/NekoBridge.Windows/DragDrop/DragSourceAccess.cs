@@ -78,6 +78,11 @@ internal static class DragSourceAccess
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
+    internal static (int Integrity,bool Elevated) DesktopPermission()
+    {
+        using var token=OpenDesktopToken(out _);
+        return(ReadIntegrityLevel(token),TokenValue(token,TokenElevation)!=0);
+    }
 
     internal static void Launch(string executable, string arguments)
     {
@@ -114,6 +119,19 @@ internal static class DragSourceAccess
     }
 
     internal static void VerifyWorker(uint pid, string executable)
+        =>VerifyProcess(pid,executable,0x2000,0);
+
+    internal static void VerifyDesktopWorker(uint pid,string executable)
+    {
+        using var desktop=OpenDesktopToken(out _);
+        VerifyProcess(pid,executable,ReadIntegrityLevel(desktop),TokenValue(desktop,TokenElevation));
+    }
+    internal static void VerifyDesktopContext()
+        =>VerifyDesktopWorker((uint)Environment.ProcessId,Environment.ProcessPath!);
+    internal static void VerifyParent(uint pid,string executable)
+        =>VerifyProcess(pid,executable,null,null);
+
+    private static void VerifyProcess(uint pid,string executable,int? expectedIntegrity,int? expectedElevation)
     {
         using var process = OpenProcess(0x1000, false, pid);
         var image = new StringBuilder(32768);
@@ -128,8 +146,9 @@ internal static class DragSourceAccess
         {
             if (worker.User == null || current.User == null || !worker.User.Equals(current.User)
                 || TokenValue(token, TokenSessionId) != TokenValue(current.AccessToken, TokenSessionId)
-                || TokenValue(token, TokenElevation) != 0 || ReadIntegrityLevel(token) != 0x2000)
-                throw new UnauthorizedAccessException("拖放辅助进程不是当前桌面的普通权限进程。");
+                || expectedElevation is {} elevation&&TokenValue(token,TokenElevation)!=elevation
+                || expectedIntegrity is {} integrity&&ReadIntegrityLevel(token)!=integrity)
+                throw new UnauthorizedAccessException("拖放进程的账户、登录会话或权限与预期不匹配。");
         }
     }
 

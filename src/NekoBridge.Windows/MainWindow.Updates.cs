@@ -70,7 +70,7 @@ public partial class MainWindow
     private void UpdateRestart_Click(object sender,RoutedEventArgs e)
     {
         if(_updateBusy||_updateManager?.UpdatePendingRestart is not {} pending)return;
-        if(_busyCrossing||_dropOnRelease||_incoming!=null||_sourceCapture.Peer!=Guid.Empty||_updateTransfers.Count>0||_historyWindow?.IsWorking==true)
+        if(_dragCoordinator.IsWorking||_updateTransfers.Count>0||_historyWindow?.IsWorking==true)
         {
             UpdateStatusText.Text="请先结束文件传输或拖放，再重启更新。";return;
         }

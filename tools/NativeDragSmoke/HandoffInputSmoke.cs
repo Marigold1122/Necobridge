@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using NekoBridge.Core;
+using NekoBridge.Windows.DragDrop;
 using NekoBridge.Windows.Input;
 
 internal static class HandoffInputSmoke
@@ -13,7 +14,7 @@ internal static class HandoffInputSmoke
         var type=typeof(InputRouter);
         lock(type.GetField("_gate",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(router)!)
         {
-        var names=new[]{"_owner","_active","_dragStarting","_leftDown","_edgePending","_pendingLocalEdge","_edgeRetreated","_dragCrossingBlocked","_generation","_parkController","_x","_y","_targetWidth","_targetHeight","_move","_dropPending","_fileDragSource","_fileDragId"};
+        var names=new[]{"_owner","_active","_dragStarting","_leftDown","_edgePending","_pendingLocalEdge","_edgeRetreated","_dragCrossingBlocked","_generation","_parkController","_x","_y","_targetWidth","_targetHeight","_move","_dropPending","_fileDragSource","_fileDragId","_localSourcePress","_localSourceEnded"};
         var saved=new Dictionary<FieldInfo,object?>();
         foreach(string name in names){var f=type.GetField(name,BindingFlags.Instance|BindingFlags.NonPublic)!;saved.Add(f,f.GetValue(router));}
         void Set(string name,object? value)=>type.GetField(name,BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(router,value);
@@ -61,6 +62,32 @@ internal static class HandoffInputSmoke
             }
             finally{if(!hadRight)buttons.Remove(2);}
             Console.WriteLine("PASS pending drop leaves local movement and clicks available");
+            if(NativeDragBridge.SystemLeftDown)throw new Exception("Source release bookkeeping probe requires an idle mouse");
+            Guid held=Guid.NewGuid();
+            Set("_active",remote);Set("_dragStarting",false);Set("_leftDown",true);Set("_fileDragSource",local);Set("_fileDragId",held);
+            Set("_localSourcePress",held);Set("_localSourceEnded",false);
+            bool hadLeft=buttons.Contains(1);
+            try
+            {
+                buttons.Add(1);
+                router.FinishFileDrag(cancelNativeSource:false);
+                router.ReleaseSessionSourceButton(held);
+                if((Guid)Get("_localSourcePress")! !=held||!(bool)Get("_localSourceEnded")!)
+                    throw new Exception("Ending the file gesture lost the original native press owner");
+                swallowed=(bool)handler.Invoke(router,[new PhysicalInput("button",Data:1,Flags:1)])!;
+                if(swallowed||(Guid)Get("_localSourcePress")! !=Guid.Empty)
+                    throw new Exception("The ended source did not receive its physical release");
+                Set("_localSourcePress",held);Set("_localSourceEnded",false);Set("_leftDown",false);
+                router.ReleaseSessionSourceButton(held);
+                if((Guid)Get("_localSourcePress")! !=Guid.Empty)throw new Exception("Late native exit could not release the original press after gesture cleanup");
+                Set("_localSourcePress",held);Set("_localSourceEnded",true);Set("_active",local);
+                handler.Invoke(router,[new PhysicalInput("button",Data:1)]);
+                router.ReleaseSessionSourceButton(held);
+                if((Guid)Get("_localSourcePress")! !=Guid.Empty||(bool)Get("_localSourceEnded")!||!router.LeftDown)
+                    throw new Exception("Old source cleanup changed a new physical press");
+            }
+            finally{if(hadLeft)buttons.Add(1);else buttons.Remove(1);}
+            Console.WriteLine("PASS retained source press survives file-gesture cleanup, receives its real release and cannot release a newer press");
         }
         finally{foreach(var entry in saved)entry.Key.SetValue(router,entry.Value);}
         }

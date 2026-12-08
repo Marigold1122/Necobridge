@@ -14,6 +14,8 @@ public partial class App : Application
     [STAThread]
     public static void Main(string[] args)
     {
+        if(args.Length>0&&args[0]==DragDrop.DesktopDragWorker.Argument)
+        {Environment.ExitCode=DragDrop.DesktopDragWorker.Run(args);return;}
         if(args.Length>0&&args[0]==DragDrop.DesktopDragCapture.Argument)
         {
             Environment.ExitCode=DragDrop.DesktopDragCapture.RunWorker(args);
