@@ -69,6 +69,8 @@ internal sealed partial class DragCoordinator
             source.Stop.Token.ThrowIfCancellationRequested();
             if(source.Ended||!_router.CanCaptureSessionSource(controller,request.SessionId))throw new OperationCanceledException();
             _drag.BindSource(request.SessionId,controller);
+            if(SupportsEarlyFeedback(controller))
+                SendSession(request with {Action=FileDragAction.SourceFeedback,ItemCount=paths.Count});
             var offer=await Task.Run(()=>_node.CreateOffer(controller,paths,DragSourceAccess.WithDesktopFileAccess,source.Stop.Token),source.Stop.Token);
             source.Offer=offer;
             source.Stop.Token.ThrowIfCancellationRequested();
@@ -142,7 +144,7 @@ internal sealed partial class DragCoordinator
         Guid recipient=packet.Action switch
         {
             FileDragAction.CaptureSource or FileDragAction.EndSource or FileDragAction.ReleaseOffer=>packet.SourceId,
-            FileDragAction.PrepareHover or FileDragAction.LeaveHover or FileDragAction.RequestDrop or FileDragAction.QueryDrop=>packet.TargetId,
+            FileDragAction.HoverFeedback or FileDragAction.PrepareHover or FileDragAction.LeaveHover or FileDragAction.RequestDrop or FileDragAction.QueryDrop=>packet.TargetId,
             _=>packet.ControllerId
         };
         if(recipient==_node.LocalId)UI(()=>HandleSessionMessage(_node.LocalId,packet));

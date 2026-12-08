@@ -749,6 +749,7 @@ internal sealed partial class DragCoordinator : IDisposable
     }
     private void CancelDrag()
     {
+        _feedbackStop?.Cancel();_feedbackStop?.Dispose();_feedbackStop=null;_feedbackRequest=null;
         if(_sessionController is {} current)
         {
             CancelControllerSession(current);

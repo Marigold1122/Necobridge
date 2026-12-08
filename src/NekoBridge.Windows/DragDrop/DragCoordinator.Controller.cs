@@ -19,6 +19,8 @@ internal sealed partial class DragCoordinator
         internal Task<SessionFiles>? Files;
         internal CancellationTokenSource? HoverStop;
         internal FileDragMessage? Hover;
+        internal FileDragMessage? Feedback;
+        internal int ItemCount;
         internal readonly Dictionary<Guid,FileOffer> Offers=new();
         private bool disposed;
         public void Dispose(){if(disposed)return;disposed=true;HoverStop?.Cancel();HoverStop?.Dispose();Stop.Cancel();Stop.Dispose();}
@@ -62,6 +64,7 @@ internal sealed partial class DragCoordinator
         current.Files??=ReadSessionFiles(current);
         var hover=current.Gesture.Hover!;
         current.HoverStop=CancellationTokenSource.CreateLinkedTokenSource(current.Stop.Token);
+        PublishFeedback(current);
         _=PrepareControllerHover(current,hover,current.HoverStop.Token);
         return true;
     }
@@ -79,6 +82,7 @@ internal sealed partial class DragCoordinator
                 if(!gesture.ConfirmFiles())throw new OperationCanceledException();
                 _drag.BindSource(gesture.SessionId,_node.LocalId);
                 TraceController(current,"files-identified",current.Gesture.Hover?.PeerId??Guid.Empty);
+                current.ItemCount=paths.Count;PublishFeedback(current);
                 return new(paths,null);
             }
             catch(NoFileDragException) when(!token.IsCancellationRequested)
@@ -101,6 +105,8 @@ internal sealed partial class DragCoordinator
             var files=await current.Files!.WaitAsync(token);
             token.ThrowIfCancellationRequested();
             if(files.Paths==null&&files.Offer==null)return;
+            if(current.ItemCount==0)current.ItemCount=files.Paths?.Count??files.Offer!.ItemCount;
+            PublishFeedback(current);
             Guid provider,offerId;
             if(hover.PeerId==_node.LocalId)
             {
@@ -237,8 +243,8 @@ internal sealed partial class DragCoordinator
     private void LeaveControllerHover(SessionController current)
     {
         current.HoverStop?.Cancel();current.HoverStop?.Dispose();current.HoverStop=null;
-        if(current.Hover is {} hover)SendSession(hover with {Action=FileDragAction.LeaveHover});
-        current.Hover=null;
+        if((current.Hover??current.Feedback) is {} hover)SendSession(hover with {Action=FileDragAction.LeaveHover});
+        current.Feedback=null;current.Hover=null;
         current.Gesture.Leave();
     }
 
@@ -304,6 +310,8 @@ internal sealed partial class DragCoordinator
     private void OnSessionPeersChanged()=>UI(CheckSessionPeers);
     private void CheckSessionPeers()
     {
+        if(_feedbackRequest is {} feedback&&feedback.ControllerId!=_node.LocalId&&!_node.IsConnected(feedback.ControllerId))
+            HideTargetFeedback(feedback);
         if(_sessionController is {} gesture&&(!SessionCapable(gesture.Gesture.SourceId)
             ||gesture.Hover is {} hover&&!SessionCapable(hover.TargetId)))
         {

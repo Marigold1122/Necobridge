@@ -12,7 +12,7 @@ using Forms=System.Windows.Forms;
 
 internal static class CoordinatorSmoke
 {
-    internal static async Task Check(BridgeNode controller,BridgeNode target,CancellationToken ct,BridgeNode? sourcePeer=null,bool filesFound=true,bool releaseBeforeIdentification=false,bool loseAcceptance=false,bool failExtraction=false,bool resetTargetResults=false)
+    internal static async Task Check(BridgeNode controller,BridgeNode target,CancellationToken ct,BridgeNode? sourcePeer=null,bool filesFound=true,bool releaseBeforeIdentification=false,bool loseAcceptance=false,bool failExtraction=false,bool resetTargetResults=false,bool earlyFeedback=false)
     {
         if(failExtraction&&(sourcePeer==null||!filesFound||loseAcceptance))throw new ArgumentException("Native failure check requires a typed remote source and a delivered acceptance");
         if(resetTargetResults&&(!loseAcceptance||sourcePeer==null))throw new ArgumentException("Result reset requires a lost acceptance with a typed source");
@@ -131,6 +131,11 @@ internal static class CoordinatorSmoke
                 sourceResponse=ReplySource();
                 async Task ReplySource()
                 {
+                    if(earlyFeedback&&filesFound)
+                    {
+                        await sourcePeer!.SendAsync(peer,new ControlMessage{Kind="filedrag1",FileDrag=packet with {Action=FileDragAction.SourceFeedback,ItemCount=1}},ct);
+                        await permitSourceResponse.Task.WaitAsync(ct);
+                    }
                     if(releaseBeforeIdentification)await permitSourceResponse.Task.WaitAsync(ct);
                     await sourcePeer!.SendAsync(peer,new ControlMessage{Kind="filedrag1",FileDrag=packet with {Action=FileDragAction.SourceFiles,FilesFound=filesFound,OfferId=filesFound?offer.Id:Guid.Empty,ProviderId=sourcePeer.LocalId}},ct);
                 }
@@ -185,6 +190,14 @@ internal static class CoordinatorSmoke
                     Console.WriteLine("PASS ordinary held-button crossing without Windows file data ends without a copy or file-drop error");
                     if(releaseBeforeIdentification)Console.WriteLine("PASS early ordinary release ignores a deliberately late source classification without starting a native hover");
                     return;
+                }
+                if(earlyFeedback)
+                {
+                    await WaitPreview(true,ct);
+                    if(sourceResponse?.IsCompleted!=false||nativeDrops!=0||Directory.GetFileSystemEntries(destination).Length!=0)
+                        throw new IOException("Early preview waited for metadata or started a copy");
+                    Console.WriteLine("PASS controller forwards source feedback before source metadata is available");
+                    permitSourceResponse.TrySetResult();
                 }
                 var hoverReady=await Next(FileDragAction.HoverReady);
                 if(hoverReady.State!=FileCopyState.Accepted)throw new IOException(hoverReady.Error);
@@ -329,9 +342,37 @@ internal static class CoordinatorSmoke
             using var heartbeat=new System.Threading.Timer(_=>router.Accept(controller.LocalId,new ControlMessage{Kind="keepalive"}),null,0,250);
             await controller.SendAsync(target.LocalId,new ControlMessage{Kind="enter",InputSequence=1,X=request.X,Y=request.Y},ct);
             await controller.SendAsync(target.LocalId,new ControlMessage{Kind="move",InputSequence=2,X=request.X,Y=request.Y},ct);
+            if(earlyFeedback)
+            {
+                var preview=request with {Action=FileDragAction.HoverFeedback,OfferId=Guid.Empty,ItemCount=1};
+                var elapsed=System.Diagnostics.Stopwatch.StartNew();
+                await Packet(preview);await WaitPreview(true,ct);
+                Console.WriteLine($"First preview visible over paired TLS: {elapsed.Elapsed.TotalMilliseconds:F1} ms (no metadata/native preparation)");
+                if(nativeDrops!=0||bridge.CaptureDiagnostics().State.Contains("targetActive=True")||Directory.GetFileSystemEntries(destination).Length!=0)
+                    throw new IOException("Preview started native drag or wrote files");
+                await Task.Delay(150,ct); // Deliberately withhold the metadata preparation request.
+                await Packet(preview with {Action=FileDragAction.LeaveHover});await WaitPreview(false,ct);
+                await Packet(preview);await Task.Delay(30,ct);
+                if(PreviewVisible())throw new IOException("Late feedback resurrected a cancelled hover");
+                request=request with {HoverEpoch=2,InputSequence=3};
+                await controller.SendAsync(target.LocalId,new ControlMessage{Kind="move",InputSequence=3,X=request.X,Y=request.Y},ct);
+                await Packet(request with {Action=FileDragAction.HoverFeedback,OfferId=Guid.Empty,ItemCount=1});await WaitPreview(true,ct);
+                Console.WriteLine("PASS withheld metadata does not delay preview; leave clears it and stale preview cannot resurrect");
+            }
             await Packet(request with {Action=FileDragAction.PrepareHover});
             var hover=await Next(FileDragAction.HoverReady);
             if(hover.State!=FileCopyState.Accepted)throw new IOException(hover.Error);
+            if(earlyFeedback)
+            {
+                var foreground=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                own.BeginInvoke(new Action(()=>{own.TopMost=false;own.TopMost=true;own.BringToFront();foreground.TrySetResult();}));
+                await foreground.Task.WaitAsync(ct);
+                request=request with {InputSequence=4,X=request.X+3};
+                await controller.SendAsync(target.LocalId,new ControlMessage{Kind="move",InputSequence=4,X=request.X,Y=request.Y},ct);
+                while(!NativeMethods.GetCursorPos(out var pointer)||pointer.X!=fixture.X+3||pointer.Y!=fixture.Y)await Task.Delay(1,ct);
+                NativeMethods.GetCursorPos(out var hit);
+                if(WindowFromPoint(hit)!=own.Handle)throw new IOException("Dedicated feedback latency target is occluded; refusing release");
+            }
             await Packet(request);
             var accepted=await Next(FileDragAction.DropResult);
             if(accepted.State!=FileCopyState.Accepted)throw new IOException(accepted.Error);
@@ -374,6 +415,11 @@ internal static class CoordinatorSmoke
         }
     }
 
+    private static bool PreviewVisible()=>IsWindowVisible(FindWindow(null,NativeDragFeedback.WindowTitle+" preview"));
+    private static async Task WaitPreview(bool visible,CancellationToken ct)
+    {while(PreviewVisible()!=visible)await Task.Delay(1,ct);}
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern nint FindWindow(string? kind,string title);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint window);
     [DllImport("ole32.dll")] private static extern int RegisterDragDrop(nint window,[MarshalAs(UnmanagedType.Interface)]ShellDrop.IDropTarget target);
     [DllImport("ole32.dll")] private static extern int RevokeDragDrop(nint window);
     [DllImport("user32.dll")] private static extern nint WindowFromPoint(NativeMethods.Point point);

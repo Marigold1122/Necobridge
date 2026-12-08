@@ -365,6 +365,8 @@ public sealed partial class BridgeNode : IAsyncDisposable
     {
         if (sender.FileDragProtocol != FileDragMessage.CurrentVersion || recipient.FileDragProtocol != FileDragMessage.CurrentVersion)
             throw new InvalidDataException("两端尚未协商相同的文件拖放会话协议。");
+        if (message.Action is FileDragAction.SourceFeedback or FileDragAction.HoverFeedback && (!sender.EarlyDragFeedback || !recipient.EarlyDragFeedback))
+            throw new InvalidDataException("Early feedback was not negotiated.");
         if (!message.AuthorizedSender(sender.Id,recipient.Id)
             || sender.Id == message.ControllerId && message.InputEpochId != sender.InputEpochId)
             throw new AuthenticationException("文件拖放消息的所有者或输入代次不匹配。");

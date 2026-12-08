@@ -14,7 +14,7 @@ namespace NekoBridge.Windows.DragDrop;
 internal sealed class NativeDragFeedback : Form
 {
     internal const string WindowTitle="NekoBridge native drag feedback";
-    internal readonly int ItemCount;
+    internal int ItemCount { get; private set; }
     private readonly Bitmap artwork;
     private IntPtr surface,bitmap,previousBitmap,cursorHandle;
     private Rectangle cursorShape;
@@ -32,6 +32,13 @@ internal sealed class NativeDragFeedback : Form
         artwork=new Bitmap(image);
         Text=WindowTitle;FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;
         StartPosition=FormStartPosition.Manual;TopMost=true;
+    }
+    internal void Warm(){_ = Handle;if(renderedDpi!=DeviceDpi)PrepareSurface();}
+    internal void SetItemCount(int count)
+    {
+        if(count is < 1 or > 10000)throw new ArgumentOutOfRangeException(nameof(count));
+        if(count==ItemCount)return;
+        ItemCount=count;ReleaseSurface();
     }
     protected override bool ShowWithoutActivation=>true;
     protected override CreateParams CreateParams

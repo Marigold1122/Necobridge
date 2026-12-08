@@ -14,6 +14,7 @@ internal sealed class SourceDropCapture : HelperWindow
 {
     private readonly TaskCompletionSource<IReadOnlyList<string>> files = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal Task<IReadOnlyList<string>> Files => files.Task;
+    internal event Action? FilesReady;
 
     internal SourceDropCapture()
     {
@@ -49,7 +50,7 @@ internal sealed class SourceDropCapture : HelperWindow
                     throw new IOException("拖放来源包含不可访问的文件路径。");
                 valid.Add(path);
             }
-            files.TrySetResult(valid.AsReadOnly());
+            if(files.TrySetResult(valid.AsReadOnly()))FilesReady?.Invoke();
         }
         catch (Exception ex) { files.TrySetException(ex); }
     }

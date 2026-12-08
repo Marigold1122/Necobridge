@@ -56,7 +56,7 @@ public partial class MainWindow : Window
         _router=new InputRouter(_node,Log);
         _node.LocalDevice=new DeviceDescriptor(_state.Settings.Id,_state.Settings.DeviceName,_router.Width,_router.Height,
             DropOnRelease:true,CaptureAfterCrossing:true,FileDragProtocol:FileDragMessage.CurrentVersion,
-            GeometryId:Guid.NewGuid(),InputEpochId:Guid.NewGuid());
+            GeometryId:Guid.NewGuid(),InputEpochId:Guid.NewGuid(),EarlyDragFeedback:true);
         _drag=new NativeDragBridge(_node,LogOnly,ShowOperationStatus);
         _dragDiagnostics=new DragDiagnosticExchange(_node,session=>DragDiagnostics.Snapshot(session,_router.DiagnosticState,_drag.DiagnosticState),
             DragDiagnostics.Remote,_lifetime.Token);

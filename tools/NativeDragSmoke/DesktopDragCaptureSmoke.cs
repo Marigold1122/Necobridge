@@ -16,6 +16,7 @@ internal static class DesktopDragCaptureSmoke
         var ct=deadline.Token;
         await DesktopDragWireSmoke.Check(ct);
         await DesktopFileChannelSmoke.Check(ct);
+        await CheckPreparedPipe(ct);
         DragSourceAccess.VerifyParent((uint)Environment.ProcessId,Environment.ProcessPath!);
         try
         {
@@ -75,6 +76,27 @@ internal static class DesktopDragCaptureSmoke
             if(worker.ExitCode!=1)throw new IOException("Worker did not reject invalid pointer normally");
             Console.WriteLine("PASS ordinary worker handshake (no input injected)");
         }
+    }
+
+    private static async Task CheckPreparedPipe(CancellationToken ct)
+    {
+        string name="NekoBridge-PreparedSmoke-"+Guid.NewGuid().ToString("N");
+        using var server=DesktopDragCapture.CreateServer(name);
+        using var client=new NamedPipeClientStream(".",name,PipeDirection.InOut,PipeOptions.Asynchronous);
+        var connecting=server.WaitForConnectionAsync(ct);await client.ConnectAsync(ct);await connecting;
+        using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var prepared=new DesktopDragCapture.PreparedCapture(client,lifetime.Token);
+        byte[] position=new byte[8];var waiting=server.ReadExactlyAsync(position,ct).AsTask();
+        if(waiting.IsCompleted)throw new IOException("Idle capture did not wait for a position");
+        string file=Path.Combine(Path.GetTempPath(),"prepared-smoke.txt");
+        var captured=prepared.CaptureAsync(42,-17,ct);await waiting;
+        if(BinaryPrimitives.ReadInt32LittleEndian(position)!=42||BinaryPrimitives.ReadInt32LittleEndian(position.AsSpan(4))!=-17)
+            throw new IOException("Prepared capture coordinates were corrupted");
+        await DesktopDragCapture.WriteResultAsync(server,new[]{file},0,ct);
+        var result=await captured;if(result.Count!=1||result[0]!=file)throw new IOException("Prepared capture lost paths");
+        lifetime.Cancel();
+        if(await server.ReadAsync(new byte[1],ct)!=0)throw new IOException("Prepared capture did not close on lifetime cancellation");
+        Console.WriteLine("PASS prepared capture waits without windows/input, preserves coordinates/results and closes its pipe on cancellation");
     }
 
     private static async Task MustReject(Stream wire,CancellationToken ct,string? message=null)

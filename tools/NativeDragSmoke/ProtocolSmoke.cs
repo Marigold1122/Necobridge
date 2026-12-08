@@ -22,6 +22,12 @@ internal static class ProtocolSmoke
         var copy=JsonSerializer.Deserialize<FileDragMessage>(JsonSerializer.Serialize(request))!;
         if(copy!=request||!copy.AuthorizedSender(request.ControllerId,request.TargetId)
             ||copy.AuthorizedSender(request.SourceId,request.TargetId))throw new Exception("Drag identity did not survive serialization or sender binding");
+        var feedback=request with {Action=FileDragAction.HoverFeedback,ItemCount=3,OfferId=Guid.Empty};
+        feedback.Validate();
+        if(!feedback.AuthorizedSender(request.ControllerId,request.TargetId)||feedback.AuthorizedSender(request.SourceId,request.TargetId))
+            throw new Exception("Feedback sender binding failed");
+        Invalid(()=> (feedback with {ItemCount=0}).Validate());
+        Invalid(()=> (feedback with {ItemCount=10001}).Validate());
         Invalid(()=> (request with {Version=0}).Validate());
         Invalid(()=> (request with {Action=(FileDragAction)999}).Validate());
         Invalid(()=> (request with {HoverEpoch=-1}).Validate());

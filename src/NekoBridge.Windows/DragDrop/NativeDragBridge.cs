@@ -28,6 +28,11 @@ public sealed class NativeDragBridge : IDisposable
     private DragSession? session;
     private bool disposed;
     private bool apartmentStarted;
+    private Task<DesktopDragCapture.PreparedCapture>? preparedCapture;
+    private NativeDragFeedback? feedbackPreview;
+    private System.Windows.Forms.Timer? previewTimer;
+    private Guid previewId;
+    private CancellationTokenRegistration previewRegistration;
     internal static bool SystemLeftDown => (NativeMethods.GetAsyncKeyState(1) & 0x8000) != 0;
     internal string DiagnosticState=>CaptureDiagnostics().State;
     internal (Guid Session,string State,bool Available) CaptureDiagnostics()
@@ -46,6 +51,8 @@ public sealed class NativeDragBridge : IDisposable
         :this(log,reportCopyFailure)
     {
         this.node = node ?? throw new ArgumentNullException(nameof(node));
+        _=WarmFeedbackAsync();
+        if(DragSourceAccess.RequiresDesktopWorker())preparedCapture=DesktopDragCapture.PrepareAsync(lifetime.Token);
     }
     internal NativeDragBridge(Action<string> log,Action<string>? reportCopyFailure=null)
     {
@@ -92,10 +99,72 @@ public sealed class NativeDragBridge : IDisposable
         catch (Exception ex) { done.TrySetException(ex); }
         await done.Task.ConfigureAwait(false);
     }
+    private async Task WarmFeedbackAsync()
+    {
+        try{await InvokeAsync(_=>{feedbackPreview??=new NativeDragFeedback(1){Text=NativeDragFeedback.WindowTitle+" preview"};feedbackPreview.Warm();}).ConfigureAwait(false);}
+        catch(Exception ex){if(!lifetime.IsCancellationRequested)SafeLog("Drag feedback warmup failed: "+ex.Message);}
+    }
+    internal Task ShowFeedbackPreviewAsync(Guid id,int itemCount,CancellationToken ct)
+    {
+        long requestedAt=System.Diagnostics.Stopwatch.GetTimestamp();
+        return InvokeAsync(_=>
+        {
+            ct.ThrowIfCancellationRequested();
+            CloseFeedbackPreview();
+            feedbackPreview??=new NativeDragFeedback(itemCount){Text=NativeDragFeedback.WindowTitle+" preview"};
+            feedbackPreview.SetItemCount(itemCount);
+            var visualId=Guid.NewGuid();previewId=visualId;
+            try
+            {
+                if(!NativeMethods.GetCursorPos(out var point))throw new System.ComponentModel.Win32Exception();
+                feedbackPreview.Follow(point.X,point.Y);
+                DragDiagnostics.Stage(id,$"feedback-preview-visible paintMs={System.Diagnostics.Stopwatch.GetElapsedTime(requestedAt).TotalMilliseconds:F2}");
+                previewTimer??=CreatePreviewTimer();previewTimer.Start();
+                previewRegistration=ct.Register(()=>HideFeedbackPreview(visualId));
+            }
+            catch{CloseFeedbackPreview();throw;}
+        });
+    }
+    private System.Windows.Forms.Timer CreatePreviewTimer()
+    {
+        var timer=new System.Windows.Forms.Timer{Interval=16};
+        timer.Tick+=(_,_)=>
+        {
+            try
+            {
+                if(previewId!=Guid.Empty&&NativeMethods.GetCursorPos(out var point))feedbackPreview!.Follow(point.X,point.Y);
+            }
+            catch(Exception ex){CloseFeedbackPreview();SafeLog("Drag feedback update failed: "+ex.Message);}
+        };
+        return timer;
+    }
+    private async void HideFeedbackPreview(Guid id)
+    {
+        try{await InvokeAsync(_=>{if(previewId==id)CloseFeedbackPreview();}).ConfigureAwait(false);}
+        catch(Exception ex){if(!lifetime.IsCancellationRequested)SafeLog("Drag feedback close failed: "+ex.Message);}
+    }
+    private void CloseFeedbackPreview()
+    {
+        previewRegistration.Dispose();previewRegistration=default;
+        previewId=Guid.Empty;previewTimer?.Stop();feedbackPreview?.Hide();
+    }
     public async Task<IReadOnlyList<string>> CaptureAtEdgeAsync(int x, int y, CancellationToken ct)
     {
         if (DragSourceAccess.RequiresDesktopWorker())
-            return await DesktopDragCapture.CaptureAsync(x, y, ct).ConfigureAwait(false);
+        {
+            Task<DesktopDragCapture.PreparedCapture> worker;
+            lock(gate){worker=preparedCapture??DesktopDragCapture.PrepareAsync(lifetime.Token);preparedCapture=null;}
+            try
+            {
+                var prepared=await worker.WaitAsync(ct).ConfigureAwait(false);
+                return await prepared.CaptureAsync(x,y,ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _=DisposePreparedCaptureAsync(worker);
+                lock(gate){if(!disposed)preparedCapture=DesktopDragCapture.PrepareAsync(lifetime.Token);}
+            }
+        }
         SourceDropCapture? pending = null;
         try
         {
@@ -115,6 +184,12 @@ public sealed class NativeDragBridge : IDisposable
             // A late cancellation must not close a newer capture window.
             if (pending != null) await CancelCaptureAsync(pending).ConfigureAwait(false);
         }
+    }
+    private async Task DisposePreparedCaptureAsync(Task<DesktopDragCapture.PreparedCapture> worker)
+    {
+        try{(await worker.ConfigureAwait(false)).Dispose();}
+        catch(OperationCanceledException)when(lifetime.IsCancellationRequested){}
+        catch(Exception ex){SafeLog("Desktop capture preparation failed: "+ex.Message);}
     }
     public void CancelCapture() { _ = CancelCaptureAsync(); }
     public void BindSource(Guid sessionId,Guid controllerId)
@@ -281,6 +356,10 @@ public sealed class NativeDragBridge : IDisposable
                     // queued wakes before another hover can start on this STA.
                     using var window = new HelperWindow(() => { current.NativeDown = false; Wake(current); });
                     using var feedback=new NativeDragFeedback(itemCount);
+                    long firstPosition=Volatile.Read(ref current.Position);
+                    feedback.Follow(unchecked((int)firstPosition),(int)(firstPosition>>32));
+                    CloseFeedbackPreview();
+                    DragDiagnostics.Stage(current.DiagnosticId,"feedback-native-visible");
                     using var feedbackTimer=new System.Windows.Forms.Timer{Interval=16};
                     feedbackTimer.Tick+=(_,_)=>
                     {
@@ -363,7 +442,8 @@ public sealed class NativeDragBridge : IDisposable
             if(commit.IsCompleted)
             {
                 await commit.ConfigureAwait(false);agent.Commit();
-                try{await agent.Started.Task.WaitAsync(ct).ConfigureAwait(false);started.TrySetResult();}
+                try{await agent.Started.Task.WaitAsync(ct).ConfigureAwait(false);
+                    await InvokeAsync(_=>CloseFeedbackPreview()).ConfigureAwait(false);started.TrySetResult();}
                 catch(OperationCanceledException)when(agent.Accepted.Task.IsCompletedSuccessfully&&!agent.Accepted.Task.Result){return false;}
             }
             try{accepted=await agent.Accepted.Task.WaitAsync(ct).ConfigureAwait(false);}
@@ -490,6 +570,7 @@ public sealed class NativeDragBridge : IDisposable
             sourceDrag = null;
             if (session != null) { session.Cancelled = true; RequestWake(session); }
             lifetime.Cancel();
+            if(preparedCapture is {} worker){_=DisposePreparedCaptureAsync(worker);preparedCapture=null;}
             foreach(var agent in agents)agent.Dispose();
             agents.Clear();
             foreach (WeakReference<VirtualFileDataObject> weak in objects) if (weak.TryGetTarget(out VirtualFileDataObject? data)) data.Abort();
@@ -501,7 +582,7 @@ public sealed class NativeDragBridge : IDisposable
     }
     private async Task ShutdownAsync()
     {
-        try { await InvokeAsync(_ => { CloseCapture(); Application.ExitThread(); },shuttingDown:true).ConfigureAwait(false); }
+        try { await InvokeAsync(_ => { CloseCapture();CloseFeedbackPreview();previewTimer?.Dispose();feedbackPreview?.Dispose(); Application.ExitThread(); },shuttingDown:true).ConfigureAwait(false); }
         catch (Exception ex) { SafeLog("拖放线程退出失败：" + ex.Message); }
         finally { lifetime.Dispose(); }
     }

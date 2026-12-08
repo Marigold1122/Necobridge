@@ -11,7 +11,7 @@ internal sealed partial class DragCoordinator
     private sealed record TargetHover(FileDragMessage Request, IncomingDrag Native);
     private TargetHover? _sessionTarget;
     private readonly FileDropJournal _dropResults = new();
-    private readonly Dictionary<Guid,(Guid Scope,Guid Session,long Epoch,long Sequence,bool Left)> _hoverEpochs = new();
+    private readonly Dictionary<Guid,(Guid Scope,Guid Session,long Epoch,long Sequence,bool Left,bool Preview)> _hoverEpochs = new();
 
     private async void HandleSessionMessage(Guid peer,FileDragMessage message)
     {
@@ -20,6 +20,11 @@ internal sealed partial class DragCoordinator
         {
             switch(message.Action)
             {
+                case FileDragAction.SourceFeedback:
+                    if(_sessionController is {} current&&current.Gesture.SessionId==message.SessionId&&current.Gesture.SourceId==message.SourceId&&!current.Gesture.Released)
+                    {current.ItemCount=message.ItemCount;PublishFeedback(current);}
+                    break;
+                case FileDragAction.HoverFeedback:ShowTargetFeedback(peer,message);break;
                 case FileDragAction.SourceFiles:case FileDragAction.HoverReady:case FileDragAction.DropResult:case FileDragAction.CopyResult:
                     ReceiveControllerSession(message);break;
                 case FileDragAction.CaptureSource:await CaptureSessionSource(peer,message);break;
@@ -27,9 +32,10 @@ internal sealed partial class DragCoordinator
                 case FileDragAction.ReleaseOffer:ReleaseSessionOffer(peer,message);break;
                 case FileDragAction.PrepareHover: await PrepareSessionTarget(peer,message); break;
                 case FileDragAction.LeaveHover:
+                    HideTargetFeedback(message);
                     if(_hoverEpochs.TryGetValue(peer,out var pending)&&pending.Scope==message.InputEpochId
                         &&pending.Session==message.SessionId&&pending.Epoch==message.HoverEpoch)
-                        _hoverEpochs[peer]=(pending.Scope,pending.Session,pending.Epoch,pending.Sequence,true);
+                        _hoverEpochs[peer]=(pending.Scope,pending.Session,pending.Epoch,pending.Sequence,true,false);
                     if(_sessionTarget is {} leaving&&Matches(leaving.Request,message))
                     {
                         if(!leaving.Native.DropRequested)leaving.Native.Cancel("已离开当前悬停代次");
@@ -78,9 +84,9 @@ internal sealed partial class DragCoordinator
         }
         if(request.InputSequence<=0)throw new InvalidDataException("悬停缺少输入序号。");
         if(_hoverEpochs.TryGetValue(peer,out var latest)&&latest.Scope==scope
-            &&(request.InputSequence<latest.Sequence||request.SessionId==latest.Session&&request.HoverEpoch<=latest.Epoch))
+            &&(request.InputSequence<latest.Sequence||request.SessionId==latest.Session&&(request.HoverEpoch<latest.Epoch||request.HoverEpoch==latest.Epoch&&(!latest.Preview||latest.Left))))
         {ReplySession(request,FileDragAction.HoverReady,FileCopyState.Rejected,"悬停代次已过期。");return;}
-        _hoverEpochs[peer]=(scope,request.SessionId,request.HoverEpoch,request.InputSequence,false);
+        _hoverEpochs[peer]=(scope,request.SessionId,request.HoverEpoch,request.InputSequence,false,false);
         if(_sessionTarget is {} old&&!old.Native.DropRequested)old.Native.Cancel("切换悬停代次");
         IncomingDrag? incoming=null;
         TargetHover? hover=null;

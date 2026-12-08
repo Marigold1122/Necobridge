@@ -3,7 +3,7 @@ namespace NekoBridge.Core;
 public enum FileDragAction
 {
     None, CaptureSource, SourceFiles, PrepareHover, HoverReady, LeaveHover,
-    RequestDrop, DropResult, CopyResult, EndSource, ReleaseOffer, QueryDrop
+    RequestDrop, DropResult, CopyResult, EndSource, ReleaseOffer, QueryDrop, SourceFeedback, HoverFeedback
 }
 
 public enum FileCopyState { None, Pending, Accepted, Rejected, Succeeded, Failed, Unknown }
@@ -27,6 +27,7 @@ public sealed record FileDragMessage
     public int X { get; init; }
     public int Y { get; init; }
     public bool FilesFound { get; init; }
+    public int ItemCount { get; init; }
     public bool ReturnedToSource { get; init; }
     public FileCopyState State { get; init; }
     public string? Error { get; init; }
@@ -37,7 +38,9 @@ public sealed record FileDragMessage
             || SessionId == Guid.Empty || ControllerId == Guid.Empty || SourceId == Guid.Empty
             || HoverEpoch < 0 || InputSequence < 0 || Error?.Length > 512 || !Enum.IsDefined(State))
             throw new InvalidDataException("文件拖放消息无效或协议版本不受支持。");
-        if (Action is FileDragAction.PrepareHover or FileDragAction.HoverReady or FileDragAction.LeaveHover
+        if (ItemCount is < 0 or > 10000 || Action is FileDragAction.SourceFeedback or FileDragAction.HoverFeedback && ItemCount == 0)
+            throw new InvalidDataException("Invalid drag feedback count.");
+        if (Action is FileDragAction.HoverFeedback or FileDragAction.PrepareHover or FileDragAction.HoverReady or FileDragAction.LeaveHover
             or FileDragAction.RequestDrop or FileDragAction.DropResult or FileDragAction.CopyResult or FileDragAction.QueryDrop)
         {
             if (TargetId == Guid.Empty || HoverEpoch == 0)
@@ -64,8 +67,8 @@ public sealed record FileDragMessage
     {
         FileDragAction.CaptureSource or FileDragAction.EndSource or FileDragAction.ReleaseOffer
             => sender == ControllerId && localId == SourceId,
-        FileDragAction.SourceFiles => sender == SourceId && localId == ControllerId,
-        FileDragAction.PrepareHover or FileDragAction.LeaveHover or FileDragAction.RequestDrop or FileDragAction.QueryDrop
+        FileDragAction.SourceFiles or FileDragAction.SourceFeedback => sender == SourceId && localId == ControllerId,
+        FileDragAction.HoverFeedback or FileDragAction.PrepareHover or FileDragAction.LeaveHover or FileDragAction.RequestDrop or FileDragAction.QueryDrop
             => sender == ControllerId && localId == TargetId,
         FileDragAction.HoverReady or FileDragAction.DropResult or FileDragAction.CopyResult
             => sender == TargetId && localId == ControllerId,

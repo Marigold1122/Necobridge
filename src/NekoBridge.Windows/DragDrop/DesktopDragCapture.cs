@@ -32,14 +32,36 @@ internal static class DesktopDragCapture
         return NamedPipeServerStreamAcl.Create(name,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,65536,65536,security);
     }
 
-    internal static async Task<IReadOnlyList<string>> CaptureAsync(int x, int y, CancellationToken ct)
+    // One idle worker waits on an authenticated pipe, with no capture window.
+    // Its CLR startup is paid before the pointer crosses the screen edge.
+    internal sealed class PreparedCapture : IDisposable
     {
-        if (!DragSourceAccess.Elevated) throw new InvalidOperationException("普通权限拖放无需辅助进程。");
-        ct.ThrowIfCancellationRequested();
-        var nonce = Guid.NewGuid();
-        string command = FormattableString.Invariant($"{Argument} {nonce:N} {Environment.ProcessId} {x} {y}");
-        using var pipe = await ConnectDesktopWorkerAsync(nonce, command, ct).ConfigureAwait(false);
-        return await ReadResultAsync(pipe, ct).ConfigureAwait(false);
+        private readonly NamedPipeClientStream pipe;
+        private readonly CancellationTokenRegistration registration;
+        internal PreparedCapture(NamedPipeClientStream pipe,CancellationToken lifetime)
+        {this.pipe=pipe;registration=lifetime.Register(pipe.Dispose);}
+        internal async Task<IReadOnlyList<string>> CaptureAsync(int x,int y,CancellationToken ct)
+        {
+            byte[] position=new byte[8];
+            BinaryPrimitives.WriteInt32LittleEndian(position,x);BinaryPrimitives.WriteInt32LittleEndian(position.AsSpan(4),y);
+            await pipe.WriteAsync(position,ct).ConfigureAwait(false);
+            return await ReadResultAsync(pipe,ct).ConfigureAwait(false);
+        }
+        public void Dispose(){registration.Dispose();pipe.Dispose();}
+    }
+    internal static async Task<PreparedCapture> PrepareAsync(CancellationToken ct)
+    {
+        if(!DragSourceAccess.Elevated)throw new InvalidOperationException("Desktop capture worker requires an elevated parent.");
+        using var startup=CancellationTokenSource.CreateLinkedTokenSource(ct);startup.CancelAfter(TimeSpan.FromSeconds(5));
+        Guid nonce=Guid.NewGuid();
+        string command=FormattableString.Invariant($"{Argument} {nonce:N} {Environment.ProcessId}");
+        var pipe=await ConnectDesktopWorkerAsync(nonce,command,startup.Token).ConfigureAwait(false);
+        return new PreparedCapture(pipe,ct);
+    }
+    internal static async Task<IReadOnlyList<string>> CaptureAsync(int x,int y,CancellationToken ct)
+    {
+        using var prepared=await PrepareAsync(ct).ConfigureAwait(false);
+        return await prepared.CaptureAsync(x,y,ct).ConfigureAwait(false);
     }
 
     internal static async Task<NamedPipeClientStream> ConnectDesktopWorkerAsync(Guid nonce, string command, CancellationToken ct)
@@ -84,10 +106,11 @@ internal static class DesktopDragCapture
 
     internal static int RunWorker(string[] args)
     {
-        if (args.Length != 5 || !Guid.TryParseExact(args[1], "N", out var nonce) || nonce == Guid.Empty
+        int x=0,y=0;
+        if (args.Length is not (3 or 5) || !Guid.TryParseExact(args[1], "N", out var nonce) || nonce == Guid.Empty
             || !uint.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out uint parent) || parent == 0
-            || !int.TryParse(args[3], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int x)
-            || !int.TryParse(args[4], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int y)
+            || args.Length==5&&(!int.TryParse(args[3], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out x)
+            || !int.TryParse(args[4], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out y))
             || DragSourceAccess.Elevated) return 2;
         try
         {
@@ -95,6 +118,15 @@ internal static class DesktopDragCapture
             using var pipe = CreateServer(PipeName(nonce));
             pipe.WaitForConnectionAsync(deadline.Token).GetAwaiter().GetResult();
             if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint client) || client != parent) return 2;
+            if(args.Length==3)
+            {
+                deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                byte[] position=new byte[8];
+                // Closing the parent process/bridge closes its pipe, ending this idle wait.
+                pipe.ReadExactly(position);
+                x=BinaryPrimitives.ReadInt32LittleEndian(position);y=BinaryPrimitives.ReadInt32LittleEndian(position.AsSpan(4));
+                deadline.CancelAfter(TimeSpan.FromSeconds(4));
+            }
             var bounds = SystemInformation.VirtualScreen;
             if (!bounds.Contains(x, y) || !NativeDragBridge.SystemLeftDown)
             {
@@ -121,6 +153,7 @@ internal static class DesktopDragCapture
                     if (capture.Files.IsCompleted || captureTimeout.IsCancellationRequested || deadline.IsCancellationRequested || disconnect.IsCompleted
                         || !NativeDragBridge.SystemLeftDown) pump.ExitThread();
                 };
+                capture.FilesReady+=()=>capture.BeginInvoke(new Action(pump.ExitThread));
                 capture.ShowAt(x, y);
                 timer.Start();
                 Application.Run(pump);
@@ -134,6 +167,7 @@ internal static class DesktopDragCapture
             WriteResultAsync(pipe, files, status, deadline.Token).GetAwaiter().GetResult();
             return files == null ? 1 : 0;
         }
+        catch (EndOfStreamException) when(args.Length==3){return 0;} // Idle parent closed its pipe.
         catch (Exception ex)
         {
             DragDiagnostics.Failure("desktop-drag-worker", ex);
