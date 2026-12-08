@@ -236,8 +236,10 @@ public sealed class NativeDragBridge : IDisposable
         {
             System.Runtime.InteropServices.ComTypes.IDataObject data;
             VirtualFileDataObject? remoteData = null;
+            int itemCount;
             if (localPaths != null)
             {
+                itemCount=localPaths.Count;
                 DataObject? local = null;
                 DragSourceAccess.WithDesktopFileAccess(() => local = CreateLocalDropData(localPaths));
                 data = local!;
@@ -250,6 +252,7 @@ public sealed class NativeDragBridge : IDisposable
                 if (!current.Down) return false;
                 if(desktopAgent)
                     return await RunDesktopTarget(current,sourcePeer,offer,prepared,commit,started,stop.Token,NotifyCopy).ConfigureAwait(false);
+                itemCount=offer.ItemCount;
                 var cache = openFile!=null?new RemoteFileCache(openFile,SafeLog):new RemoteFileCache(node!,sourcePeer,offerId,SafeLog);
                 try { remoteData = new VirtualFileDataObject(offer, cache, ReportCopyFailure, NotifyCopy); }
                 catch { cache.Dispose(); throw; }
@@ -277,7 +280,7 @@ public sealed class NativeDragBridge : IDisposable
                     // Each hover owns its message window. Destroying it removes
                     // queued wakes before another hover can start on this STA.
                     using var window = new HelperWindow(() => { current.NativeDown = false; Wake(current); });
-                    using var feedback=new NativeDragFeedback();
+                    using var feedback=new NativeDragFeedback(itemCount);
                     using var feedbackTimer=new System.Windows.Forms.Timer{Interval=16};
                     feedbackTimer.Tick+=(_,_)=>
                     {

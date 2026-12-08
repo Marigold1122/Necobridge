@@ -10,7 +10,7 @@
     <AssemblyName>NekoBridge</AssemblyName>
     <RootNamespace>NekoBridge.Windows</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>2.2.4</Version>
+    <Version>2.2.5</Version>
     <!-- WPF owns startup; process DPI awareness is declared in app.manifest. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
     <ApplicationIcon>Assets/nekobridge.ico</ApplicationIcon>
@@ -23,6 +23,7 @@
     <ProjectReference Include="../NekoBridge.Core/NekoBridge.Core.csproj" />
     <Resource Include="Assets/4955775.png" />
     <Resource Include="Assets/logo.png" />
+    <EmbeddedResource Include="Assets/drag-file-stack.png" LogicalName="NekoBridge.DragFileStack.png" />
     <Content Include="Assets/Icons/Lucide/LICENSE.txt" CopyToPublishDirectory="PreserveNewest" CopyToOutputDirectory="PreserveNewest" />
     <Resource Include="Assets/Fonts/JiangChengYuanTi-500W.ttf" />
     <Resource Include="Assets/Fonts/JiangChengYuanTi-600W.ttf" />

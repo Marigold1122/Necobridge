@@ -208,6 +208,7 @@ internal static class Program
     static async Task CheckDragFeedback(bool realTargets=false)
     {
         FeedbackVisualSmoke.CheckPlacement();
+        SynchronizationContext.SetSynchronizationContext(null);
         using var first=Identity("Feedback-A");using var second=Identity("Feedback-B");
         var settings=new AppSettings{Port=Port()};
         await using var receiver=new BridgeNode(new AppSettings{Port=Port()},first,()=>{});
@@ -220,8 +221,9 @@ internal static class Program
         try
         {
             string file=Path.Combine(root,"source.txt");File.WriteAllText(file,"native feedback");
-            var offer=source.CreateOffer(receiver.LocalId,new[]{file});
-            var expected=new Dictionary<string,byte[]?>{{"source.txt",File.ReadAllBytes(file)}};
+            string secondFile=Path.Combine(root,"second.txt");File.WriteAllText(secondFile,"second item");
+            var offer=source.CreateOffer(receiver.LocalId,new[]{file,secondFile});
+            var expected=new Dictionary<string,byte[]?>{{"source.txt",File.ReadAllBytes(file)},{"second.txt",File.ReadAllBytes(secondFile)}};
             if(realTargets)
             {
                 using var bridge=new NativeDragBridge(receiver,Console.WriteLine);

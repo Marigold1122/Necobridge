@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Threading;
@@ -202,13 +203,11 @@ internal static class NativeDropSmoke
                     {
                         try
                         {
-                            int pointer=(int)typeof(NativeDragFeedback).GetField("pointerExtent",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(feedback)!;
-                            int pointerPixels=pointer*feedback.DeviceDpi/96;
-                            bool matches=feedback.Visible&&feedback.Width==64*feedback.DeviceDpi/96
-                                &&feedback.Height==feedback.Width&&feedback.Left>target.Center.X+3
-                                &&!feedback.Bounds.IntersectsWith(new Rectangle(target.Center.X+3,target.Center.Y,pointerPixels,pointerPixels))
-                                &&System.Math.Abs(feedback.Top-target.Center.Y)<pointerPixels/2;
-                            if(matches)feedback.Update();
+                            bool matches=feedback.Visible&&feedback.Width==(int)Math.Round(74.4*feedback.DeviceDpi/96)
+                                &&feedback.Height==(int)Math.Round(67.2*feedback.DeviceDpi/96)
+                                &&feedback.Left<target.Center.X+3&&feedback.Top<target.Center.Y;
+                            if(feedback.ItemCount!=expected.Keys.Count(key=>!key.Contains('/')))
+                                throw new IOException("Feedback count differs from top-level selection");
                             checkedImage.TrySetResult(matches);
                         }
                         catch(Exception ex){checkedImage.TrySetException(ex);}
@@ -217,7 +216,7 @@ internal static class NativeDropSmoke
                     if(!follows)await Task.Delay(5,timeout.Token);
                 }
                 FeedbackVisualSmoke.Capture($"{(localFeedback?"local":"remote")}-{(rightEdge?"right":"left")}",actual.X,actual.Y,whiteBackground:true);
-                Console.WriteLine($"PASS independent native outline {feedback.Width}x{feedback.Height} visible from {(rightEdge?"right":"left")} edge using {(localFeedback?"local physical":"received remote")} pointer; screenshot saved");
+                Console.WriteLine($"PASS branded file stack {feedback.Width}x{feedback.Height}, count={feedback.ItemCount}, visible from {(rightEdge?"right":"left")} edge using {(localFeedback?"local physical":"received remote")} pointer");
                 if(WindowFromPoint(actual)!=target.Window.Handle)throw new IOException("Feedback intercepted the native target");
             }
             if(agentFailure==AgentFailure.ExitWhileHovering)
