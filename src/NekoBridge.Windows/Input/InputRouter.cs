@@ -41,6 +41,7 @@ internal sealed class InputRouter : IDisposable
     private Guid _fileDragSource;
     private Guid _fileDragId;
     private bool _fileDragSessionProtocol;
+    private Guid _capturedSourceId;
     private Guid _localSourcePress;
     private bool _localSourceEnded;
     private Guid _heldSourceOwner;
@@ -92,12 +93,18 @@ internal sealed class InputRouter : IDisposable
     internal InputRouter(BridgeNode node,Action<string> log)
     {
         _node=node;_log=log;_active=node.LocalId;
+        _node.PeersChanged+=OnPeersChanged;
         _parking=new CursorParking(log);
         _hooks=new InputHooks(HandlePhysical,log);
         _sender=Task.Run(SendLoopAsync);
         _timer=new System.Threading.Timer(Tick,null,100,100);
     }
     internal void SetLayout(IEnumerable<Guid> layout)=>SetLayout(layout.Select((id,i)=>new LayoutCell(id,i,0)));
+    private void OnPeersChanged()
+    {
+        lock(_gate)
+            if(!_disposed&&_active!=_node.LocalId&&!_node.IsConnected(_active))ReturnLocalLocked();
+    }
     internal void SetLayout(IEnumerable<LayoutCell> layout)
     {
         lock(_gate)
@@ -259,7 +266,10 @@ internal sealed class InputRouter : IDisposable
                 // Accumulating in destination pixels is equivalent, retaining fractions.
                 // Read the actual cursor each time so injected parking/return moves do
                 // not become physical deltas. Suppression keeps the top-edge park fixed.
-                if(!NativeMethods.GetCursorPos(out var parked))
+                NativeMethods.Point parked;
+                if(e.PointerOriginX is {} originX&&e.PointerOriginY is {} originY)
+                    parked=new NativeMethods.Point{X=originX,Y=originY};
+                else if(!NativeMethods.GetCursorPos(out parked))
                 {
                     _log("无法读取本机光标位置，已停止远程控制。");
                     ReturnLocalLocked();return false;
@@ -359,7 +369,8 @@ internal sealed class InputRouter : IDisposable
                 }
                 foreach(var key in _physicalKeys)NativeMethods.InjectKey(key.Key,key.Value.Scan,true,key.Value.Extended);
                 foreach(int button in _physicalButtons)if(!fileDrag||button!=1)InjectButton(button,true);
-                if(!nativeDrag&&target!=_node.LocalId&&!(captureInBackground&&fileDragSource==_node.LocalId))
+                if(captureInBackground&&fileDragSource==_node.LocalId&&_capturedSourceId==fileDragId)ParkCursor();
+                else if(!nativeDrag&&target!=_node.LocalId&&!(captureInBackground&&fileDragSource==_node.LocalId))
                     ParkCursor(positionDirectly:true);
             }
             (_targetWidth,_targetHeight)=Size(target);
@@ -421,6 +432,7 @@ internal sealed class InputRouter : IDisposable
             bool sessionOwnsNativeButton=_localSourcePress==_fileDragId&&_localSourcePress!=Guid.Empty;
             _fileDragSource=Guid.Empty;_fileDragId=Guid.Empty;_dropPending=false;
             _fileDragSessionProtocol=false;
+            if(_capturedSourceId==_localSourcePress||source==_node.LocalId)_capturedSourceId=Guid.Empty;
             if(cancelNativeSource&&!sessionOwnsNativeButton&&source==_node.LocalId&&_active!=_node.LocalId)TryCancelSourceDrag();
         }
     }
@@ -492,8 +504,10 @@ internal sealed class InputRouter : IDisposable
     {
         lock(_gate)
         {
-            if(peer==Guid.Empty?_fileDragId==id&&_active!=_node.LocalId
-                :HasHeldRemoteSource(peer,id)&&_owner==Guid.Empty)ParkCursor();
+            bool current=peer==Guid.Empty?_fileDragId==id:HasHeldRemoteSource(peer,id);
+            if(!current)return;
+            _capturedSourceId=id;
+            if(peer==Guid.Empty?_active!=_node.LocalId:_owner==Guid.Empty)ParkCursor();
         }
     }
     internal bool HoldRemoteSource(Guid peer)
@@ -646,7 +660,7 @@ internal sealed class InputRouter : IDisposable
                     if(!preserve){CancelHeldRemoteSourceLocked();CancelDragRequested?.Invoke();}
                     ReleaseReceivedLocked(preserve);_owner=Guid.Empty;
                     _parkController=peer;_parkHeartbeat=DateTime.UtcNow;
-                    if(!typedSource&&(m.Flags!=3||!preserve))ParkCursor();
+                    if(typedSource?_capturedSourceId==_heldSourceId:m.Flags!=3||!preserve)ParkCursor();
                     _log("收到离开消息：被控端进入光标隐藏状态。");
                     break;
                 case "move":
@@ -660,6 +674,7 @@ internal sealed class InputRouter : IDisposable
                 case "button":
                     if(m.Data is <1 or >5||m.Flags is <0 or >1)throw new InvalidOperationException("远端鼠标事件无效");
                     bool up=m.Flags==1;
+                    if(m.Data==1&&!up)_capturedSourceId=Guid.Empty;
                     if(m.Data==1&&!up&&_heldSessionCancelPending)
                     {
                         _heldSourceOwner=Guid.Empty;_heldSourceId=Guid.Empty;
@@ -758,6 +773,7 @@ internal sealed class InputRouter : IDisposable
     {
         lock(_gate){if(_disposed)return;ReturnLocalLocked();ReleaseReceivedLocked();_disposed=true;}
         _timer.Dispose();_hooks.Dispose();_parking.Dispose();_outbox.Writer.TryComplete();
+        _node.PeersChanged-=OnPeersChanged;
         _stop.Cancel();
         try{_sender.GetAwaiter().GetResult();}catch(OperationCanceledException){}
         _stop.Dispose();

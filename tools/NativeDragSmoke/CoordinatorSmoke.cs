@@ -275,7 +275,7 @@ internal static class CoordinatorSmoke
                 if((!loseAcceptance&&controllerRouter.ActiveId!=target.LocalId)||sourceEnded!=1||sourceReleased!=1||sourceCaptures!=1||nativeDrops!=1)
                     throw new Exception("Controller changed input ownership or repeated source cleanup");
                 if(loseAcceptance&&(resultQueries!=1||lostAcceptance!=1||controllerRouter.ActiveId!=controller.LocalId))
-                    throw new Exception("Connection recovery replayed a drop, missed its result query or left remote input ownership active");
+                    throw new Exception($"Connection recovery mismatch: queries={resultQueries}, lost={lostAcceptance}, active={controllerRouter.ActiveId}, local={controller.LocalId}, target={target.LocalId}");
                 if(resetTargetResults)
                 {
                     await VerifyControllerState(hasCopy:false);

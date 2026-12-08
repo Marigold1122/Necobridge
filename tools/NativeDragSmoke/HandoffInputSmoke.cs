@@ -33,6 +33,15 @@ internal static class HandoffInputSmoke
             handler.Invoke(router,move);
             double expectedX=300+InputRouter.NormalizePointerDelta(24,router.Width,1920);
             if(Math.Abs((double)Get("_x")!-expectedX)>0.001||Get("_move")==null)throw new Exception("Remote movement did not resume after OLE startup");
+            Set("_x",300d);Set("_y",300d);
+            // The native pointer has since been parked elsewhere. An event
+            // observed before that relocation still owns its original delta.
+            handler.Invoke(router,new object[]{new PhysicalInput("move",cursor.X+724,cursor.Y+312,
+                PointerOriginX:cursor.X+700,PointerOriginY:cursor.Y+300)});
+            if(Math.Abs((double)Get("_x")!-expectedX)>0.001
+                ||Math.Abs((double)Get("_y")!-(300+InputRouter.NormalizePointerDelta(12,router.Height,1080)))>0.001)
+                throw new Exception("Source parking turned an observed 24/12 move into a screen-wide jump");
+            Console.WriteLine("PASS queued physical movement retains its hook-time origin across source parking, without a speed threshold or displacement clamp");
             Set("_dragStarting",true);Set("_active",local);
             bool blocked=(bool)handler.Invoke(router,new object[]{new PhysicalInput("move",router.Left+router.Width/2,router.Top+router.Height/2)})!;
             if(!blocked)throw new Exception("Local startup let pre-handoff cursor movement reach Windows");

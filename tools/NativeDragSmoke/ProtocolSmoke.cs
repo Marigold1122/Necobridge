@@ -103,6 +103,19 @@ internal static class ProtocolSmoke
                 if(!router.CompleteCrossing(controller.LocalId,original.X-router.Left,original.Y-router.Top,fileDragSource:controller.LocalId,fileDragId:id,captureInBackground:true)
                     ||router.UsesSessionFileDrag(id)!=modernFirst)
                     throw new Exception("Returning to the source changed the selected protocol");
+                if(modernFirst)
+                {
+                    // Capture may finish after a rapid return to the source.
+                    // Record completion there, then leave the same source again.
+                    router.ParkAfterSourceCapture(id);
+                    if(!router.CompleteCrossing(first,2,2,fileDragSource:controller.LocalId,fileDragId:id,captureInBackground:true))
+                        throw new Exception("A captured local source could not leave again");
+                    var parking=typeof(InputRouter).GetField("_parking",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(router)!;
+                    if(!(bool)parking.GetType().GetField("_visible",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(parking)!)
+                        throw new Exception("Leaving a captured local source again did not request cursor parking");
+                    router.CompleteCrossing(controller.LocalId,original.X-router.Left,original.Y-router.Top,fileDragSource:controller.LocalId,fileDragId:id,captureInBackground:true);
+                    Console.WriteLine("PASS local source capture finishing after return is reused and the second departure parks the source cursor again");
+                }
                 left.SetValue(router,false);
                 router.ReleaseSessionSourceButton(id);
                 router.FinishFileDrag(cancelNativeSource:false);

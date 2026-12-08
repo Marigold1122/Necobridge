@@ -8,7 +8,8 @@ using Forms = System.Windows.Forms;
 
 namespace NekoBridge.Windows.Input;
 
-internal readonly record struct PhysicalInput(string Kind,int X=0,int Y=0,int Data=0,int Flags=0,bool SourceInjected=false,nuint SourceExtraInfo=0);
+internal readonly record struct PhysicalInput(string Kind,int X=0,int Y=0,int Data=0,int Flags=0,bool SourceInjected=false,nuint SourceExtraInfo=0,
+    int? PointerOriginX=null,int? PointerOriginY=null);
 
 internal sealed class InputHooks : IDisposable
 {
@@ -78,6 +79,11 @@ internal sealed class InputHooks : IDisposable
                     _=>default
                 };
                 e=e with {SourceInjected=(m.Flags&1)!=0,SourceExtraInfo=m.ExtraInfo};
+                // Bind the delta to the native position at hook observation,
+                // before waiting for routing state. A later source recenter
+                // must not turn an already queued move into a screen-wide jump.
+                if(e.Kind=="move"&&NativeMethods.GetCursorPos(out var origin))
+                    e=e with {PointerOriginX=origin.X,PointerOriginY=origin.Y};
                 try { if(e.Kind!=null && _handle(e)) return 1; }
                 catch(Exception ex){ _log($"输入处理失败：{ex.Message}"); }
             }

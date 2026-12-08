@@ -277,6 +277,8 @@ public sealed class NativeDragBridge : IDisposable
                     // Each hover owns its message window. Destroying it removes
                     // queued wakes before another hover can start on this STA.
                     using var window = new HelperWindow(() => { current.NativeDown = false; Wake(current); });
+                    using var outline=new DragOutline();
+                    current.Outline=outline;
                     current.Origin = window.PointToScreen(Point.Empty);
                     current.Started = started;
                     Interlocked.Exchange(ref current.Handle, window.Handle);
@@ -302,6 +304,7 @@ public sealed class NativeDragBridge : IDisposable
                     finally
                     {
                         Interlocked.Exchange(ref current.Handle, IntPtr.Zero);
+                        current.Outline=null;
                         GC.KeepAlive(data);
                     }
                 }).ConfigureAwait(false);
@@ -493,6 +496,7 @@ public sealed class NativeDragBridge : IDisposable
     private sealed class DragSession : IDropSource
     {
         internal Guid DiagnosticId;
+        internal DragOutline? Outline;
         internal volatile bool Down = true, NativeDown = true, Cancelled;
         internal Exception? Failure;
         internal IntPtr Handle;
@@ -518,8 +522,10 @@ public sealed class NativeDragBridge : IDisposable
             {
                 if (Down && !Cancelled)
                 {
+                    if(NativeMethods.GetCursorPos(out var pointer))Outline?.Follow(pointer.X,pointer.Y);
                     Started?.TrySetResult();
                 }
+                else Outline?.Hide();
                 return OleNative.DefaultCursors;
             }
             catch(Exception ex){RecordInputFailure(this,ex);return OleNative.DefaultCursors;}
