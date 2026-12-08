@@ -8,6 +8,25 @@ using Forms=System.Windows.Forms;
 
 internal static class FeedbackVisualSmoke
 {
+    internal static void CheckPlacement()
+    {
+        var screen=new Rectangle(0,0,1920,1080);
+        Check(new Rectangle(400,250,64,64),screen,96,new Rectangle(476,262,64,64));
+        Check(new Rectangle(1880,250,40,64),screen,96,new Rectangle(1804,262,64,64));
+        Check(new Rectangle(400,1040,64,40),screen,96,new Rectangle(476,964,64,64));
+        Check(new Rectangle(1880,1040,40,40),screen,96,new Rectangle(1804,964,64,64));
+        Check(new Rectangle(-8,-8,64,64),screen,96,new Rectangle(68,4,64,64));
+        Check(new Rectangle(-1800,300,64,64),new Rectangle(-1920,0,1920,1080),96,new Rectangle(-1724,312,64,64));
+        Check(new Rectangle(400,300,256,256),screen,96,new Rectangle(668,312,64,64));
+        Check(new Rectangle(600,450,192,192),screen,144,new Rectangle(810,468,96,96));
+        Console.WriteLine("PASS marker stays beside the pointer, flips at edges, and keeps its size with enlarged pointers and DPI");
+        static void Check(Rectangle pointer,Rectangle screen,int dpi,Rectangle expected)
+        {
+            var actual=NativeDragFeedback.Place(pointer,screen,dpi);
+            if(actual!=expected||!screen.Contains(actual)||actual.IntersectsWith(pointer))
+                throw new IOException($"Feedback placement mismatch: {actual}, expected {expected}, pointer {pointer}");
+        }
+    }
     internal static void Capture(string name,int x,int y,bool whiteBackground=false)
     {
         nint window=FindWindow(null,NativeDragFeedback.WindowTitle);

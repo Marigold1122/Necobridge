@@ -203,9 +203,11 @@ internal static class NativeDropSmoke
                         try
                         {
                             int pointer=(int)typeof(NativeDragFeedback).GetField("pointerExtent",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(feedback)!;
-                            bool matches=feedback.Visible&&feedback.Width>=64*feedback.DeviceDpi/96
-                                &&feedback.Height==feedback.Width&&feedback.Left==target.Center.X+3+16*feedback.DeviceDpi/96
-                                &&feedback.Top==target.Center.Y+(pointer+16)*feedback.DeviceDpi/96;
+                            int pointerPixels=pointer*feedback.DeviceDpi/96;
+                            bool matches=feedback.Visible&&feedback.Width==64*feedback.DeviceDpi/96
+                                &&feedback.Height==feedback.Width&&feedback.Left>target.Center.X+3
+                                &&!feedback.Bounds.IntersectsWith(new Rectangle(target.Center.X+3,target.Center.Y,pointerPixels,pointerPixels))
+                                &&System.Math.Abs(feedback.Top-target.Center.Y)<pointerPixels/2;
                             if(matches)feedback.Update();
                             checkedImage.TrySetResult(matches);
                         }

@@ -207,6 +207,7 @@ internal static class Program
     }
     static async Task CheckDragFeedback(bool realTargets=false)
     {
+        FeedbackVisualSmoke.CheckPlacement();
         using var first=Identity("Feedback-A");using var second=Identity("Feedback-B");
         var settings=new AppSettings{Port=Port()};
         await using var receiver=new BridgeNode(new AppSettings{Port=Port()},first,()=>{});
