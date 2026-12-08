@@ -15,7 +15,8 @@ internal static class NativeDropSmoke
 {
     internal enum AgentFailure { None, ExitWhileHovering, ContentRead, ContentDisconnect }
     internal static async Task Check(NativeDragBridge bridge,InputRouter router,Guid peer,Guid offer,string destination,IReadOnlyDictionary<string,byte[]?> expected,bool rightEdge,bool cancel=false,IReadOnlyList<string>? localPaths=null,bool explicitDrop=false,bool releaseBeforeCommit=false,bool releaseDuringMove=false,bool asyncCopy=false,
-        FileOffer? preparedOffer=null,Func<FileEntry,CancellationToken,Task<Stream>>? openFile=null,bool desktopAgent=false,bool desktopBridge=false,AgentFailure agentFailure=AgentFailure.None)
+        FileOffer? preparedOffer=null,Func<FileEntry,CancellationToken,Task<Stream>>? openFile=null,bool desktopAgent=false,bool desktopBridge=false,AgentFailure agentFailure=AgentFailure.None,
+        bool verifyFeedback=false,bool localFeedback=false)
     {
         if(agentFailure!=AgentFailure.None&&(!desktopAgent||agentFailure!=AgentFailure.ExitWhileHovering&&!asyncCopy))
             throw new ArgumentException("Agent failure checks require a separate agent and deferred content for a read failure");
@@ -115,7 +116,15 @@ internal static class NativeDropSmoke
         Action<bool>? agentButton=null;
         try
         {
-            router.Accept(peer,new ControlMessage{Kind="enter",X=rightEdge?router.Width-3:2,Y=target.Center.Y-router.Top});
+            void Move(int x,int y)
+            {
+                if(!localFeedback){router.Accept(peer,new ControlMessage{Kind="move",X=x-router.Left,Y=y-router.Top});return;}
+                NativeMethods.MoveCursor(x,y);
+                typeof(InputRouter).GetMethod("HandlePhysical",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!
+                    .Invoke(router,new object[]{new PhysicalInput("move",x,y)});
+            }
+            if(localFeedback)Move(router.Left+(rightEdge?router.Width-3:2),target.Center.Y);
+            else router.Accept(peer,new ControlMessage{Kind="enter",X=rightEdge?router.Width-3:2,Y=target.Center.Y-router.Top});
             using var heartbeat=new System.Threading.Timer(_=>router.Accept(peer,new ControlMessage{Kind="keepalive"}),null,0,250);
             var prepared=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -155,7 +164,7 @@ internal static class NativeDropSmoke
             commit.TrySetResult();
             // Move before startup acknowledgement: the starter must use the
             // latest target position, not pin the pointer to the entry edge.
-            router.Accept(peer,new ControlMessage{Kind="move",X=target.Center.X-router.Left,Y=target.Center.Y-router.Top});
+            Move(target.Center.X,target.Center.Y);
             if(releaseBeforeCommit)
             {
                 if(await operation.WaitAsync(timeout.Token)||dropped.Task.IsCompleted||nativePresses!=0)
@@ -170,8 +179,8 @@ internal static class NativeDropSmoke
             var foreground=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             target.Window.BeginInvoke(new Action(()=>{target.Window.TopMost=false;target.Window.TopMost=true;target.Window.BringToFront();foreground.TrySetResult();}));
             await foreground.Task.WaitAsync(timeout.Token);
-            if(router.OwnerId!=peer)throw new InvalidOperationException("Synthetic starter incorrectly revoked receiver ownership");
-            router.Accept(peer,new ControlMessage{Kind="move",X=target.Center.X+3-router.Left,Y=target.Center.Y-router.Top});
+            if(router.OwnerId!=(localFeedback?Guid.Empty:peer))throw new InvalidOperationException("Synthetic starter incorrectly changed receiver ownership");
+            Move(target.Center.X+3,target.Center.Y);
             await WaitForCursor(target.Center.X+3,target.Center.Y,timeout.Token);
             NativeMethods.GetCursorPos(out var actual);
             Console.WriteLine($"Receiver move actual=({actual.X},{actual.Y}) expected=({target.Center.X+3},{target.Center.Y}) owner={router.OwnerId==peer} targetHit={WindowFromPoint(actual)==target.Window.Handle}");
@@ -179,6 +188,32 @@ internal static class NativeDropSmoke
             Console.WriteLine($"Receiver hit HWND={hit} PID={hitPid} target={target.Window.Handle}");
             if(hit!=target.Window.Handle)throw new InvalidOperationException("Dedicated test target is occluded; refusing release");
             await entered.Task.WaitAsync(timeout.Token);
+            if(verifyFeedback)
+            {
+                nint visual;
+                while((visual=FindWindow(null,NativeDragFeedback.WindowTitle))==0)await Task.Delay(5,timeout.Token);
+                var feedback=(NativeDragFeedback)Forms.Control.FromHandle(visual)!;
+                bool follows=false;
+                while(!follows)
+                {
+                    var checkedImage=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    feedback.BeginInvoke(new Action(()=>
+                    {
+                        try
+                        {
+                            var cursor=(Forms.Cursor)typeof(NativeDragFeedback).GetField("image",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(feedback)!;
+                            bool matches=feedback.Visible&&cursor.Handle!=Forms.Cursors.Arrow.Handle
+                                &&feedback.Left+cursor.HotSpot.X==target.Center.X+3&&feedback.Top+cursor.HotSpot.Y==target.Center.Y;
+                            checkedImage.TrySetResult(matches);
+                        }
+                        catch(Exception ex){checkedImage.TrySetException(ex);}
+                    }));
+                    follows=await checkedImage.Task.WaitAsync(timeout.Token);
+                    if(!follows)await Task.Delay(5,timeout.Token);
+                }
+                Console.WriteLine($"PASS native OLE image visible from {(rightEdge?"right":"left")} edge using {(localFeedback?"local physical":"received remote")} pointer; target remains hit-testable");
+                if(WindowFromPoint(actual)!=target.Window.Handle)throw new IOException("Feedback intercepted the native target");
+            }
             if(agentFailure==AgentFailure.ExitWhileHovering)
             {
                 using(var worker=System.Diagnostics.Process.GetProcessById((int)agent!.WorkerId))
@@ -217,10 +252,10 @@ internal static class NativeDropSmoke
             {
                 // Continuous movement must update the real OLE target, including
                 // leaving and re-entering it, without starting any native press.
-                router.Accept(peer,new ControlMessage{Kind="move",X=target.Center.X+120-router.Left,Y=target.Center.Y-router.Top});
+                Move(target.Center.X+120,target.Center.Y);
                 await WaitForCursor(target.Center.X+120,target.Center.Y,timeout.Token);
                 await leftTarget.Task.WaitAsync(timeout.Token);
-                router.Accept(peer,new ControlMessage{Kind="move",X=target.Center.X+3-router.Left,Y=target.Center.Y-router.Top});
+                Move(target.Center.X+3,target.Center.Y);
                 await WaitForCursor(target.Center.X+3,target.Center.Y,timeout.Token);
                 await reentered.Task.WaitAsync(timeout.Token);
             }
@@ -249,6 +284,7 @@ internal static class NativeDropSmoke
                     throw new InvalidOperationException("Validating a drop moved the pointer");
                 bridge.UpdateRemoteButton(false);
             }
+            else if(localFeedback)bridge.UpdateRemoteButton(false);
             else router.Accept(peer,new ControlMessage{Kind="button",Data=1,Flags=1});
             await operation.WaitAsync(timeout.Token);
             if(asyncCopy)
@@ -345,6 +381,7 @@ internal static class NativeDropSmoke
         Console.WriteLine("PASS low-level hook returned from local drag release");
     }
     [DllImport("user32.dll",SetLastError=true)] private static extern uint SendInput(uint count,ref NativeMethods.Input input,int size);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern nint FindWindow(string? className,string title);
 
     [DllImport("user32.dll")] static extern nint WindowFromPoint(NativeMethods.Point point);
     [DllImport("ole32.dll")] static extern int RegisterDragDrop(nint window,[MarshalAs(UnmanagedType.Interface)]ShellDrop.IDropTarget target);

@@ -19,6 +19,11 @@ internal static class Program
     {
         if(args.Length>0&&args[0]==DesktopDragWorker.Argument)return DesktopDragWorker.Run(args);
         Console.OutputEncoding=System.Text.Encoding.UTF8;
+        if(Array.IndexOf(args,"--drag-feedback-only")>=0)
+        {
+            try{CheckDragFeedback().GetAwaiter().GetResult();return 0;}
+            catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+        }
         if (Array.IndexOf(args,"--drag-session-state-only")>=0)
         {
             try{GestureStateSmoke.Check();return 0;}
@@ -198,6 +203,35 @@ internal static class Program
             File.Delete(file);
             if(explorerRoot!=null)Directory.Delete(explorerRoot);
         }
+    }
+    static async Task CheckDragFeedback()
+    {
+        using var first=Identity("Feedback-A");using var second=Identity("Feedback-B");
+        var settings=new AppSettings{Port=Port()};
+        await using var receiver=new BridgeNode(new AppSettings{Port=Port()},first,()=>{});
+        await using var source=new BridgeNode(settings,second,()=>{});
+        using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        await receiver.StartAsync(stop.Token);await source.StartAsync(stop.Token);source.PairingEnabled=true;
+        await receiver.ConnectAsync($"127.0.0.1:{settings.Port}",source.PairingKey,stop.Token);
+        string root=Directory.CreateTempSubdirectory("NekoBridge-Feedback-").FullName;
+        NativeMethods.GetCursorPos(out var original);
+        try
+        {
+            string file=Path.Combine(root,"source.txt");File.WriteAllText(file,"native feedback");
+            var offer=source.CreateOffer(receiver.LocalId,new[]{file});
+            var expected=new Dictionary<string,byte[]?>{{"source.txt",File.ReadAllBytes(file)}};
+            foreach(bool local in new[]{false,true})
+            foreach(bool right in new[]{false,true})
+            {
+                using var bridge=new NativeDragBridge(receiver,Console.WriteLine);
+                using var router=new InputRouter(receiver,Console.WriteLine);await router.Ready.WaitAsync(stop.Token);
+                router.LocalPointerMoved+=bridge.UpdatePointer;
+                router.RemoteLeftChanged+=bridge.UpdateRemoteButton;
+                await NativeDropSmoke.Check(bridge,router,source.LocalId,offer.Id,Path.Combine(root,$"{local}-{right}"),expected,right,
+                    verifyFeedback:true,localFeedback:local);
+            }
+        }
+        finally{NativeMethods.MoveCursor(original.X,original.Y);Directory.Delete(root,true);}
     }
     static async Task CheckHandoffInput()
     {
