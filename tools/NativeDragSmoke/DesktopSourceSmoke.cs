@@ -75,7 +75,7 @@ internal static class DesktopSourceSmoke
     });
 
     internal static Task Target(NativeDragBridge bridge,InputRouter router,Guid peer,Guid offer,string ownDirectory,
-        IReadOnlyDictionary<string,byte[]?> expected,bool desktopAgent)=>WithDesktop((hwnd,view,ct)=>
+        IReadOnlyDictionary<string,byte[]?> expected,bool desktopAgent,bool captureFeedback=false)=>WithDesktop((hwnd,view,ct)=>
     {
         string desktopPath=Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
         if(!ownDirectory.StartsWith("NekoBridge-DesktopTarget-",StringComparison.Ordinal)||Path.GetFileName(ownDirectory)!=ownDirectory)
@@ -89,7 +89,7 @@ internal static class DesktopSourceSmoke
         try
         {
             var point=EmptyPosition(view);
-            ExplorerSmoke.RunDrop(bridge,router,peer,offer,desktopPath,expected,hwnd,point.X,point.Y,ct,desktop:true,desktopAgent:desktopAgent);
+            ExplorerSmoke.RunDrop(bridge,router,peer,offer,desktopPath,expected,hwnd,point.X,point.Y,ct,desktop:true,desktopAgent:desktopAgent,captureFeedback:captureFeedback);
             Console.WriteLine($"PASS actual Windows desktop accepts paired file/folder drop and exact content; separateAgent={desktopAgent}");
         }
         finally{if(Directory.Exists(destination))Directory.Delete(destination,true);}

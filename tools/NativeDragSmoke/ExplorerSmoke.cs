@@ -11,17 +11,17 @@ using NekoBridge.Windows.Input;
 
 internal static class ExplorerSmoke
 {
-    internal static Task Drop(NativeDragBridge bridge,InputRouter router,Guid peer,Guid offer,string folder,IReadOnlyDictionary<string,byte[]?> expected) => WithFolder(folder,(handle,root,ct) =>
+    internal static Task Drop(NativeDragBridge bridge,InputRouter router,Guid peer,Guid offer,string folder,IReadOnlyDictionary<string,byte[]?> expected,bool captureFeedback=false) => WithFolder(folder,(handle,root,ct) =>
     {
         AutomationElement? view=null;
         Wait(() => (view=root.FindFirst(TreeScope.Descendants,new PropertyCondition(AutomationElement.ClassNameProperty,"UIItemsView")))!=null,ct);
         var bounds=view!.Current.BoundingRectangle;
         int x=(int)(bounds.Left+bounds.Width/2),y=(int)(bounds.Top+bounds.Height/2);
-        RunDrop(bridge,router,peer,offer,folder,expected,handle,x,y,ct);
+        RunDrop(bridge,router,peer,offer,folder,expected,handle,x,y,ct,captureFeedback:captureFeedback);
     });
 
     internal static void RunDrop(NativeDragBridge bridge,InputRouter router,Guid peer,Guid offer,string folder,IReadOnlyDictionary<string,byte[]?> expected,
-        nint handle,int x,int y,CancellationToken ct,bool desktop=false,bool desktopAgent=false)
+        nint handle,int x,int y,CancellationToken ct,bool desktop=false,bool desktopAgent=false,bool captureFeedback=false)
     {
         router.Accept(peer,new ControlMessage{Kind="enter",X=x-router.Left,Y=y-router.Top});
         Wait(()=>NativeMethods.GetCursorPos(out var p)&&Math.Abs(p.X-x)<=1&&Math.Abs(p.Y-y)<=1,ct);
@@ -42,6 +42,7 @@ internal static class ExplorerSmoke
             router.Accept(peer,new ControlMessage{Kind="move",X=x+4-router.Left,Y=y-router.Top});
             Wait(()=>NativeMethods.GetCursorPos(out var p)&&Math.Abs(p.X-x-4)<=1&&Math.Abs(p.Y-y)<=1,ct);
             EnsureWindow(handle,desktop);
+            if(captureFeedback)FeedbackVisualSmoke.Capture(desktop?"actual-desktop":"actual-explorer",x+4,y);
             bridge.UpdateRemoteButton(false);
             if(!operation.WaitAsync(ct).GetAwaiter().GetResult())throw new IOException("Real Explorer rejected the native drop");
             var result=copied.Task.WaitAsync(ct).GetAwaiter().GetResult();

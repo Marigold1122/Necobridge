@@ -17,11 +17,12 @@ internal static class Program
 {
     [STAThread] static int Main(string[] args)
     {
+        System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
         if(args.Length>0&&args[0]==DesktopDragWorker.Argument)return DesktopDragWorker.Run(args);
         Console.OutputEncoding=System.Text.Encoding.UTF8;
-        if(Array.IndexOf(args,"--drag-feedback-only")>=0)
+        if(Array.IndexOf(args,"--drag-feedback-only")>=0||Array.IndexOf(args,"--drag-feedback-real-targets")>=0)
         {
-            try{CheckDragFeedback().GetAwaiter().GetResult();return 0;}
+            try{CheckDragFeedback(Array.IndexOf(args,"--drag-feedback-real-targets")>=0).GetAwaiter().GetResult();return 0;}
             catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
         }
         if (Array.IndexOf(args,"--drag-session-state-only")>=0)
@@ -204,7 +205,7 @@ internal static class Program
             if(explorerRoot!=null)Directory.Delete(explorerRoot);
         }
     }
-    static async Task CheckDragFeedback()
+    static async Task CheckDragFeedback(bool realTargets=false)
     {
         using var first=Identity("Feedback-A");using var second=Identity("Feedback-B");
         var settings=new AppSettings{Port=Port()};
@@ -220,6 +221,20 @@ internal static class Program
             string file=Path.Combine(root,"source.txt");File.WriteAllText(file,"native feedback");
             var offer=source.CreateOffer(receiver.LocalId,new[]{file});
             var expected=new Dictionary<string,byte[]?>{{"source.txt",File.ReadAllBytes(file)}};
+            if(realTargets)
+            {
+                using var bridge=new NativeDragBridge(receiver,Console.WriteLine);
+                using var router=new InputRouter(receiver,Console.WriteLine);await router.Ready.WaitAsync(stop.Token);
+                router.LocalPointerMoved+=bridge.UpdatePointer;router.RemoteLeftChanged+=bridge.UpdateRemoteButton;
+                string explorerFolder=Path.Combine(root,"NekoBridge-ExplorerSmoke-feedback");Directory.CreateDirectory(explorerFolder);
+                await ExplorerSmoke.Drop(bridge,router,source.LocalId,offer.Id,explorerFolder,expected,captureFeedback:true);
+                string name="NekoBridge-DesktopTarget-Feedback-"+Guid.NewGuid().ToString("N");
+                string directory=Path.Combine(root,name);Directory.CreateDirectory(directory);File.Copy(file,Path.Combine(directory,"source.txt"));
+                var desktopOffer=source.CreateOffer(receiver.LocalId,new[]{directory});
+                var desktopExpected=new Dictionary<string,byte[]?>{{name,null},{name+"/source.txt",File.ReadAllBytes(file)}};
+                await DesktopSourceSmoke.Target(bridge,router,source.LocalId,desktopOffer.Id,name,desktopExpected,false,captureFeedback:true);
+                return;
+            }
             foreach(bool local in new[]{false,true})
             foreach(bool right in new[]{false,true})
             {

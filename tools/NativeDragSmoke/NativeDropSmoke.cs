@@ -45,6 +45,7 @@ internal static class NativeDropSmoke
                 {
                     var bounds=Forms.Screen.PrimaryScreen!.Bounds;
                     using var window=new Forms.Form{FormBorderStyle=Forms.FormBorderStyle.None,ShowInTaskbar=false,TopMost=true,StartPosition=Forms.FormStartPosition.Manual,Bounds=new Rectangle(bounds.Width/2-100,bounds.Height/2-50,200,100)};
+                    if(verifyFeedback){window.Bounds=new Rectangle(bounds.Width/2-240,bounds.Height/2-180,480,360);window.BackColor=Color.White;}
                     window.Shown+=(_,_)=>{window.BringToFront();Console.WriteLine($"Shell window bounds={window.Bounds} handle={window.Handle}");};
                     var shell=ShellDrop.Open(destination);
                     var proxy=new ShellDrop.ObservedTarget(shell,entered,reentered,dropped);
@@ -201,9 +202,11 @@ internal static class NativeDropSmoke
                     {
                         try
                         {
-                            var cursor=(Forms.Cursor)typeof(NativeDragFeedback).GetField("image",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(feedback)!;
-                            bool matches=feedback.Visible&&cursor.Handle!=Forms.Cursors.Arrow.Handle
-                                &&feedback.Left+cursor.HotSpot.X==target.Center.X+3&&feedback.Top+cursor.HotSpot.Y==target.Center.Y;
+                            int pointer=(int)typeof(NativeDragFeedback).GetField("pointerExtent",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(feedback)!;
+                            bool matches=feedback.Visible&&feedback.Width>=64*feedback.DeviceDpi/96
+                                &&feedback.Height==feedback.Width&&feedback.Left==target.Center.X+3+16*feedback.DeviceDpi/96
+                                &&feedback.Top==target.Center.Y+(pointer+16)*feedback.DeviceDpi/96;
+                            if(matches)feedback.Update();
                             checkedImage.TrySetResult(matches);
                         }
                         catch(Exception ex){checkedImage.TrySetException(ex);}
@@ -211,7 +214,8 @@ internal static class NativeDropSmoke
                     follows=await checkedImage.Task.WaitAsync(timeout.Token);
                     if(!follows)await Task.Delay(5,timeout.Token);
                 }
-                Console.WriteLine($"PASS native OLE image visible from {(rightEdge?"right":"left")} edge using {(localFeedback?"local physical":"received remote")} pointer; target remains hit-testable");
+                FeedbackVisualSmoke.Capture($"{(localFeedback?"local":"remote")}-{(rightEdge?"right":"left")}",actual.X,actual.Y,whiteBackground:true);
+                Console.WriteLine($"PASS independent native outline {feedback.Width}x{feedback.Height} visible from {(rightEdge?"right":"left")} edge using {(localFeedback?"local physical":"received remote")} pointer; screenshot saved");
                 if(WindowFromPoint(actual)!=target.Window.Handle)throw new IOException("Feedback intercepted the native target");
             }
             if(agentFailure==AgentFailure.ExitWhileHovering)
@@ -248,7 +252,7 @@ internal static class NativeDropSmoke
                 Console.WriteLine("PASS release queued behind a blocked old target copies only into the final native folder");
                 return;
             }
-            if(!cancel)
+            if(!cancel&&!verifyFeedback)
             {
                 // Continuous movement must update the real OLE target, including
                 // leaving and re-entering it, without starting any native press.
