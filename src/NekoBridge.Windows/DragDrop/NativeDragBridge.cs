@@ -277,8 +277,8 @@ public sealed class NativeDragBridge : IDisposable
     }
     private void CloseCapture() { capture?.Dispose(); capture = null; }
 
-    public Task<bool> BeginRemoteDragAsync(Guid sourcePeer, Guid offerId, TaskCompletionSource prepared, Task commit, TaskCompletionSource started, CancellationToken ct, IReadOnlyList<string>? localPaths = null, Guid? diagnosticId = null, Action<NativeCopyResult>? copyCompleted = null)
-        =>BeginDragAsync(sourcePeer,offerId,prepared,commit,started,ct,localPaths,diagnosticId,copyCompleted,null,null,
+    public Task<bool> BeginRemoteDragAsync(Guid sourcePeer, Guid offerId, TaskCompletionSource prepared, Task commit, TaskCompletionSource started, CancellationToken ct, IReadOnlyList<string>? localPaths = null, Guid? diagnosticId = null, Action<NativeCopyResult>? copyCompleted = null, FileOffer? preparedOffer = null)
+        =>BeginDragAsync(sourcePeer,offerId,prepared,commit,started,ct,localPaths,diagnosticId,copyCompleted,preparedOffer,null,
             localPaths==null&&DragSourceAccess.RequiresDesktopWorker());
     internal Task<bool> BeginDesktopDragAsync(Guid sourcePeer,Guid offerId,TaskCompletionSource prepared,Task commit,
         TaskCompletionSource started,CancellationToken ct,Action<NativeCopyResult> copyCompleted)

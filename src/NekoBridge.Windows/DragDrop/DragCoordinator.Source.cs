@@ -120,6 +120,8 @@ internal sealed partial class DragCoordinator
         await _drag.EndSourceAsync(request.SessionId,controller,request.ReturnedToSource,_lifetime);
         _router.ForgetSessionSource(controller,request.SessionId,releaseNativeButton:!request.ReturnedToSource);
         DragDiagnostics.Session(_node.LocalId,request,"source-ended");
+        if(!retain&&!request.ReturnedToSource&&source.Result?.FilesFound==true)
+            CollectSessionDiagnostics(request);
         if(source.Result==null)return; // Capture continuation owns cleanup.
         if(source.Offer is {} offer)
         {

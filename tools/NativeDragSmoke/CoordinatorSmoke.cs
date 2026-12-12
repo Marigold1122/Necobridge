@@ -12,7 +12,7 @@ using Forms=System.Windows.Forms;
 
 internal static class CoordinatorSmoke
 {
-    internal static async Task Check(BridgeNode controller,BridgeNode target,CancellationToken ct,BridgeNode? sourcePeer=null,bool filesFound=true,bool releaseBeforeIdentification=false,bool loseAcceptance=false,bool failExtraction=false,bool resetTargetResults=false,bool earlyFeedback=false)
+    internal static async Task Check(BridgeNode controller,BridgeNode target,CancellationToken ct,BridgeNode? sourcePeer=null,bool filesFound=true,bool releaseBeforeIdentification=false,bool loseAcceptance=false,bool failExtraction=false,bool resetTargetResults=false,bool earlyFeedback=false,bool moveAfterRelease=false)
     {
         if(failExtraction&&(sourcePeer==null||!filesFound||loseAcceptance))throw new ArgumentException("Native failure check requires a typed remote source and a delivered acceptance");
         if(resetTargetResults&&(!loseAcceptance||sourcePeer==null))throw new ArgumentException("Result reset requires a lost acceptance with a typed source");
@@ -22,12 +22,14 @@ internal static class CoordinatorSmoke
         File.WriteAllText(source,"Coordinated native drop over paired TLS");Directory.CreateDirectory(destination);
         var expected=new Dictionary<string,byte[]?>{{"source.txt",File.ReadAllBytes(source)}};
         var offer=sourcePeer==null?controller.CreateOffer(target.LocalId,new[]{source}):sourcePeer.CreateOffer(controller.LocalId,new[]{source});
-        using var controllerBridge=sourcePeer!=null?new NativeDragBridge(controller,Console.WriteLine):null;
-        using var controllerRouter=sourcePeer!=null?new InputRouter(controller,Console.WriteLine):null;
-        if(controllerRouter!=null)await controllerRouter.Ready.WaitAsync(ct);
+        bool localTarget=controller==target;
+        using var controllerBridge=sourcePeer!=null&&!localTarget?new NativeDragBridge(controller,Console.WriteLine):null;
+        using var separateRouter=controllerBridge!=null?new InputRouter(controller,Console.WriteLine):null;
+        if(separateRouter!=null)await separateRouter.Ready.WaitAsync(ct);
         using var bridge=new NativeDragBridge(target,Console.WriteLine);
         using var router=new InputRouter(target,Console.WriteLine);
         await router.Ready.WaitAsync(ct);
+        var controllerRouter=localTarget?router:separateRouter;
         var ready=new TaskCompletionSource<(Forms.Form Window,int X,int Y,DragCoordinator Coordinator)>(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var responses=new List<FileDragMessage>();
@@ -42,7 +44,7 @@ internal static class CoordinatorSmoke
         using var allowFailure=new ManualResetEventSlim();
         var failureStarted=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var failureReported=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        string targetAddress=controller.Peers.First(p=>p.Id==target.LocalId).Address;
+        string targetAddress=loseAcceptance?controller.Peers.First(p=>p.Id==target.LocalId).Address:string.Empty;
         var arrived=new SemaphoreSlim(0);
         var thread=new Thread(()=>
         {
@@ -79,9 +81,9 @@ internal static class CoordinatorSmoke
                         (peer,message)=>_ = Send(peer,message),ct);
                     var coordinator=CreateTarget();
                     resetResults=()=>{coordinator.Dispose();coordinator=CreateTarget();};
-                    using var controllerCoordinator=controllerRouter!=null?new DragCoordinator(controller,controllerRouter,controllerBridge!,a=>form.BeginInvoke(a),
+                    using var controllerCoordinator=separateRouter!=null?new DragCoordinator(controller,separateRouter,controllerBridge!,a=>form.BeginInvoke(a),
                         Console.WriteLine,message=>{Interlocked.Increment(ref userErrors);Console.WriteLine(message);},(peer,message)=>_ = controller.SendAsync(peer,message,ct),ct):null;
-                    control=controllerCoordinator;
+                    control=localTarget?coordinator:controllerCoordinator;
                     async Task Send(Guid peer,ControlMessage message)
                     {try{await target.SendAsync(peer,message,ct);}catch(Exception ex){ready.TrySetException(ex);}}
                     void Receive(Guid peer,ControlMessage message)
@@ -90,7 +92,7 @@ internal static class CoordinatorSmoke
                         if(message.Kind=="filedrag1")coordinator.Receive(peer,message);
                         else router.Accept(peer,message);
                     }
-                    target.MessageReceived+=Receive;
+                    if(!localTarget)target.MessageReceived+=Receive;
                     try
                     {
                         Marshal.ThrowExceptionForHR(RegisterDragDrop(handle,proxy));
@@ -157,28 +159,25 @@ internal static class CoordinatorSmoke
             var fixture=await ready.Task.WaitAsync(ct);own=fixture.Window;
             if(sourcePeer!=null)
             {
-                controllerRouter!.SetLayout(new[]{sourcePeer.LocalId,target.LocalId,controller.LocalId});
+                controllerRouter!.SetLayout(localTarget?new[]{controller.LocalId,sourcePeer.LocalId}
+                    :new[]{sourcePeer.LocalId,target.LocalId,controller.LocalId});
                 var type=typeof(InputRouter);
                 void Set(string name,object value)=>type.GetField(name,System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.SetValue(controllerRouter,value);
                 var hook=type.GetMethod("HandlePhysical",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
-                Set("_active",sourcePeer.LocalId);Set("_leftDown",true);Set("_x",(double)(controllerRouter.Width-1));Set("_y",(double)(fixture.Y-controllerRouter.Top));
+                Set("_active",sourcePeer.LocalId);Set("_leftDown",true);Set("_x",localTarget?0d:(double)(controllerRouter.Width-1));Set("_y",(double)(fixture.Y-controllerRouter.Top));
                 Set("_targetWidth",controllerRouter.Width);Set("_targetHeight",controllerRouter.Height);
                 var buttons=(HashSet<int>)type.GetField("_physicalButtons",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(controllerRouter)!;
                 buttons.Add(1);
                 NativeMethods.GetCursorPos(out var parked);
-                hook.Invoke(controllerRouter,new object[]{new PhysicalInput("move",parked.X+2,parked.Y)});
+                hook.Invoke(controllerRouter,new object[]{new PhysicalInput("move",parked.X+(localTarget?-2:2),parked.Y)});
                 Guid gesture=(Guid)type.GetField("_fileDragId",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(controllerRouter)!;
                 if(gesture==Guid.Empty||controllerRouter.ActiveId!=target.LocalId)throw new Exception("Controller did not cross before source capture");
-                // Drive normal hook deltas in small steps; all remote movement
-                // and final-release sequencing still use the real InputRouter.
-                while(true)
+                if(localTarget)
                 {
-                    var snapshot=controllerRouter.CurrentFileDragSnapshot(gesture,target.LocalId)!;
-                    int dx=Math.Clamp(fixture.X-controllerRouter.Left-snapshot.X,-100,100),dy=Math.Clamp(fixture.Y-controllerRouter.Top-snapshot.Y,-100,100);
-                    if(dx==0&&dy==0)break;
-                    NativeMethods.GetCursorPos(out parked);
-                    hook.Invoke(controllerRouter,new object[]{new PhysicalInput("move",parked.X+dx,parked.Y+dy)});
+                    NativeMethods.MoveCursor(fixture.X,fixture.Y);
+                    hook.Invoke(router,new object[]{new PhysicalInput("move",fixture.X,fixture.Y)});
                 }
+                else DriveTo(fixture.X-controllerRouter.Left,fixture.Y-controllerRouter.Top);
                 if(!filesFound)
                 {
                     if(!releaseBeforeIdentification)await Next(FileDragAction.SourceFiles);
@@ -199,8 +198,11 @@ internal static class CoordinatorSmoke
                     Console.WriteLine("PASS controller forwards source feedback before source metadata is available");
                     permitSourceResponse.TrySetResult();
                 }
-                var hoverReady=await Next(FileDragAction.HoverReady);
-                if(hoverReady.State!=FileCopyState.Accepted)throw new IOException(hoverReady.Error);
+                if(!localTarget)
+                {
+                    var hoverReady=await Next(FileDragAction.HoverReady);
+                    if(hoverReady.State!=FileCopyState.Accepted)throw new IOException(hoverReady.Error);
+                }
                 var controllerReady=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 long expectedEpoch=1;
                 async void CheckReady()
@@ -218,6 +220,38 @@ internal static class CoordinatorSmoke
                     catch(Exception ex){controllerReady.TrySetException(ex);}
                 }
                 own.BeginInvoke(new Action(CheckReady));await controllerReady.Task.WaitAsync(ct);
+                if(localTarget)
+                {
+                    own.Invoke(new Action(()=>{own.TopMost=false;own.TopMost=true;own.BringToFront();}));
+                    NativeMethods.MoveCursor(fixture.X+3,fixture.Y);
+                    hook.Invoke(router,new object[]{new PhysicalInput("move",fixture.X+3,fixture.Y)});
+                    // Queue one more pointer report before the posted release runs.
+                    own.Invoke(new Action(()=>
+                    {
+                        if(!NativeMethods.GetCursorPos(out var point)||WindowFromPoint(point)!=own.Handle)
+                            throw new IOException("Controller test target is occluded");
+                        hook.Invoke(router,new object[]{new PhysicalInput("rawButtonUp",Data:1,Flags:1)});
+                        hook.Invoke(router,new object[]{new PhysicalInput("button",Data:1,Flags:1)});
+                        hook.Invoke(router,new object[]{new PhysicalInput("move",moveAfterRelease?point.X+30:point.X,point.Y)});
+                    }));
+                    while(Volatile.Read(ref sourceEnded)==0)await Task.Delay(5,ct);
+                    if(moveAfterRelease)
+                    {
+                        await VerifyControllerState(hasCopy:false);
+                        if(nativeDrops!=0||sourceReleased!=0||Directory.GetFileSystemEntries(destination).Length!=0)
+                            throw new IOException("A stale local drop reached the destination");
+                        Console.WriteLine("PASS controller rejects a changed pointer position before dispatch");
+                        return;
+                    }
+                    if(nativeDrops!=1)throw new IOException("Controller rejected its own release at the same position");
+                    while(Volatile.Read(ref sourceReleased)==0)await Task.Delay(5,ct);
+                    await VerifyControllerState(hasCopy:false);
+                    ShellDrop.Verify(destination,expected);
+                    if(sourceCaptures!=1||sourceEnded!=1||sourceReleased!=1||nativeDrops!=1||!File.ReadAllBytes(source).AsSpan().SequenceEqual(expected["source.txt"]!))
+                        throw new Exception("Unexpected reverse copy or source cleanup count");
+                    Console.WriteLine("PASS controlled source to controller: one native drop despite a queued pointer report, source intact, authorization released");
+                    return;
+                }
                 DriveTo(0,fixture.Y-controllerRouter.Top);
                 NativeMethods.GetCursorPos(out parked);
                 hook.Invoke(controllerRouter,new object[]{new PhysicalInput("move",parked.X-3,parked.Y)});
@@ -407,7 +441,11 @@ internal static class CoordinatorSmoke
             if(failureStarted.Task.IsCompleted)await failureReported.Task.WaitAsync(TimeSpan.FromSeconds(3));
             controller.MessageReceived-=Response;
             if(sourcePeer!=null)sourcePeer.MessageReceived-=SourceFixture;
-            if(own!=null)own.BeginInvoke(new Action(own.Close));
+            if(own!=null)own.BeginInvoke(new Action(()=>
+            {
+                if(localTarget)control?.Dispose();
+                own.Close();
+            }));
             await closed.Task.WaitAsync(TimeSpan.FromSeconds(3));
             if(sourcePeer==null)controller.RevokeOffer(offer.Id);else sourcePeer.RevokeOffer(offer.Id);
             NativeMethods.MoveCursor(original.X,original.Y);

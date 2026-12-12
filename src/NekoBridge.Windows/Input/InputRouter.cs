@@ -141,6 +141,13 @@ internal sealed class InputRouter : IDisposable
         PhysicalLeftChanged?.Invoke(_leftDown);
     }
 
+    private bool RepeatsLocalRelease(PhysicalInput input) => input.Kind switch
+    {
+        "move" => _localPointer is {} point && point.X==input.X && point.Y==input.Y,
+        "button" => input.Data==1 && input.Flags==1 && !_physicalButtons.Contains(1),
+        _ => false
+    };
+
     private bool HandlePhysical(PhysicalInput e)
     {
         lock(_gate)
@@ -174,7 +181,10 @@ internal sealed class InputRouter : IDisposable
                 return false;
             }
             long physicalSequence=checked(++_inputSequence);
-            if(_active==_node.LocalId)_lastLocalInputSequence=physicalSequence;
+            // The UI thread can still be processing a local release when the
+            // mouse reports the same point or repeats the button-up.
+            if(_active==_node.LocalId&&(!_dropPending||!RepeatsLocalRelease(e)))
+                _lastLocalInputSequence=physicalSequence;
             if(e.Kind=="emergency")
             {
                 _leftDown=false;ReturnLocalLocked();ReleaseReceivedLocked();_owner=Guid.Empty;

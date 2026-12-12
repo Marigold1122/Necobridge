@@ -14,7 +14,7 @@ internal static class DragDiagnostics
         => Write($"{(session is {} id?$"{id:N} ":"")}failure-{stage} {error.GetType().FullName} HRESULT=0x{error.HResult:X8}{(error is Win32Exception native?$" Win32={native.NativeErrorCode}":"")}");
     internal static void Stage(Guid session,string stage)=>Write($"{session:N} {stage}");
     internal static void Session(Guid local,FileDragMessage packet,string stage,double? elapsedMs=null)
-        => Stage(packet.SessionId,$"session-{stage} protocol={packet.Version} local={local:N} controller={packet.ControllerId:N} source={packet.SourceId:N} target={packet.TargetId:N} hover={packet.HoverEpoch} input={packet.InputSequence} inputEpoch={packet.InputEpochId:N} geometry={packet.GeometryId:N} offer={packet.OfferId:N} drop={packet.DropId:N} action={packet.Action} state={packet.State} files={packet.FilesFound}{(elapsedMs is {} elapsed?$" elapsedMs={elapsed.ToString("F1",System.Globalization.CultureInfo.InvariantCulture)}":"")}");
+        => Stage(packet.SessionId,$"session-{stage} protocol={packet.Version} local={local:N} controller={packet.ControllerId:N} source={packet.SourceId:N} target={packet.TargetId:N} hover={packet.HoverEpoch} input={packet.InputSequence} inputEpoch={packet.InputEpochId:N} geometry={packet.GeometryId:N} offer={packet.OfferId:N} drop={packet.DropId:N} action={packet.Action} state={packet.State} files={packet.FilesFound} returned={packet.ReturnedToSource}{(elapsedMs is {} elapsed?$" elapsedMs={elapsed.ToString("F1",System.Globalization.CultureInfo.InvariantCulture)}":"")}");
     internal static void DesktopContext(Guid session,string role)
     {
         try

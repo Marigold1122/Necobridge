@@ -630,7 +630,7 @@ internal sealed partial class DragCoordinator : IDisposable
         if(_sourceCapture.Offer!=Guid.Empty)_node.RevokeOffer(_sourceCapture.Offer);
         _sourceCapture=default;_sourceCapturePaths=null;
     }
-    private async Task<IncomingDrag> StartTargetAsync(Guid peer,Guid id,Guid source,Guid offer,IReadOnlyList<string>? localPaths,CancellationToken ct,Guid diagnosticSession=default)
+    private async Task<IncomingDrag> StartTargetAsync(Guid peer,Guid id,Guid source,Guid offer,IReadOnlyList<string>? localPaths,CancellationToken ct,Guid diagnosticSession=default,FileOffer? preparedOffer=null)
     {
         ct.ThrowIfCancellationRequested();
         var previous=_incoming;
@@ -645,7 +645,7 @@ internal sealed partial class DragCoordinator : IDisposable
             readyStop.Token.ThrowIfCancellationRequested();
             if(peer!=_node.LocalId&&(_router.Paused||_router.ActiveId!=_node.LocalId||(_router.OwnerId!=Guid.Empty&&_router.OwnerId!=peer)))
                 throw new IOException("等待期间目标控制权已变化。");
-            RunTarget(incoming,source,offer,localPaths);
+            RunTarget(incoming,source,offer,localPaths,preparedOffer);
             return incoming;
         }
         catch
@@ -655,12 +655,12 @@ internal sealed partial class DragCoordinator : IDisposable
             throw;
         }
     }
-    private async void RunTarget(IncomingDrag incoming,Guid source,Guid offer,IReadOnlyList<string>? localPaths)
+    private async void RunTarget(IncomingDrag incoming,Guid source,Guid offer,IReadOnlyList<string>? localPaths,FileOffer? preparedOffer)
     {
         try
         {
             var operation=_drag.BeginRemoteDragAsync(source,offer,incoming.Ready,incoming.Commit.Task,incoming.Started,incoming.Stop.Token,localPaths,incoming.DiagnosticId,
-                result=>incoming.CopyEnded.TrySetResult(result));
+                result=>incoming.CopyEnded.TrySetResult(result),preparedOffer);
             try
             {
                 await incoming.Started.Task;
@@ -690,7 +690,7 @@ internal sealed partial class DragCoordinator : IDisposable
     private void CommitTarget(IncomingDrag incoming)
     {
         if(!incoming.Ready.Task.IsCompletedSuccessfully||incoming.Stop.IsCancellationRequested||incoming.Commit.Task.IsCompleted)return;
-        DragDiagnostics.Cursor(incoming.Id,"target-commit");
+        DragDiagnostics.Cursor(incoming.DiagnosticId,"target-commit");
         incoming.Commit.TrySetResult();
     }
     private async Task PrepareTarget(Guid peer,ControlMessage m)

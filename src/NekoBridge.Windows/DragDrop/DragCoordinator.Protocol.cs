@@ -92,7 +92,19 @@ internal sealed partial class DragCoordinator
         TargetHover? hover=null;
         try
         {
-            incoming=await StartTargetAsync(peer,Guid.NewGuid(),request.ProviderId==Guid.Empty?peer:request.ProviderId,request.OfferId,null,_lifetime,diagnosticSession:request.SessionId);
+            // A controller receiving the drop already fetched this manifest from
+            // the source. Only its own current hover can reuse the local copy.
+            FileOffer? manifest=null;
+            if(peer==_node.LocalId)
+            {
+                if(_sessionController is not { Files: { IsCompletedSuccessfully:true } files } controller
+                    ||controller.Hover!=request||request.ProviderId!=controller.Gesture.SourceId
+                    ||files.Result.Offer is not {} offer||offer.Id!=request.OfferId)
+                    throw new OperationCanceledException();
+                manifest=offer;
+            }
+            incoming=await StartTargetAsync(peer,Guid.NewGuid(),request.ProviderId==Guid.Empty?peer:request.ProviderId,
+                request.OfferId,null,_lifetime,diagnosticSession:request.SessionId,preparedOffer:manifest);
             if(!Current())
                 throw new OperationCanceledException();
             hover=new TargetHover(request,incoming);
@@ -119,10 +131,11 @@ internal sealed partial class DragCoordinator
         if(!_dropResults.Begin(request,out var result))
         {ReplySession(request,FileDragAction.DropResult,result.State,result.Error);return;}
         var hover=_sessionTarget;
+        bool validInput=_router.CanDropFile(peer,request.X,request.Y,request.InputSequence,request.GeometryId);
         if(hover==null||!Matches(hover.Request,request)||hover.Request.OfferId!=request.OfferId
-            ||!hover.Native.Started.Task.IsCompletedSuccessfully||hover.Native.DropRequested
-            ||!_router.CanDropFile(peer,request.X,request.Y,request.InputSequence,request.GeometryId))
+            ||!hover.Native.Started.Task.IsCompletedSuccessfully||hover.Native.DropRequested||!validInput)
         {
+            DragDiagnostics.Stage(request.SessionId,validInput?"session-drop-hover-rejected":"session-drop-input-rejected");
             result=_dropResults.Complete(request.DropId,FileCopyState.Rejected,"松手时的原生悬停或输入位置已失效。");
             ReplySession(request,FileDragAction.DropResult,result.State,result.Error);
             return;

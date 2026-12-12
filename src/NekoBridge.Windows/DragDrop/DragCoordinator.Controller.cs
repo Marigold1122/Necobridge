@@ -95,6 +95,7 @@ internal sealed partial class DragCoordinator
         if(!gesture.ConfirmFiles())throw new OperationCanceledException();
         TraceController(current,"files-identified",current.Gesture.Hover?.PeerId??Guid.Empty);
         var offer=await _node.GetOfferAsync(gesture.SourceId,reply.OfferId,token);
+        TraceController(current,"manifest-ready",gesture.Hover?.PeerId??Guid.Empty);
         return new(null,offer);
     }
 
@@ -143,6 +144,7 @@ internal sealed partial class DragCoordinator
         {
             if(!token.IsCancellationRequested&&ReferenceEquals(_sessionController,current)&&current.Gesture.Hover?.OperationId==hover.OperationId)
             {
+                DragDiagnostics.Failure("prepare-hover",ex,current.Gesture.SessionId);
                 if(current.Gesture.FilesIdentified)ShowOperationStatus("目标拖放准备失败："+ex.Message);
                 else LogOnly("文件观察结束："+ex.Message);
                 CollectSessionDiagnostics(BaseSession(current.Gesture) with {TargetId=hover.PeerId});

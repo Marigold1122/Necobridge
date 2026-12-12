@@ -20,9 +20,10 @@ internal static class Program
         System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
         if(args.Length>0&&args[0]==DesktopDragWorker.Argument)return DesktopDragWorker.Run(args);
         Console.OutputEncoding=System.Text.Encoding.UTF8;
-        if(Array.IndexOf(args,"--drag-feedback-latency")>=0)
+        bool reverseDrop=Array.IndexOf(args,"--reverse-drop-only")>=0;
+        if(reverseDrop||Array.IndexOf(args,"--drag-feedback-latency")>=0)
         {
-            try{CheckFeedbackLatency().GetAwaiter().GetResult();return 0;}
+            try{CheckFeedbackLatency(reverseDrop).GetAwaiter().GetResult();return 0;}
             catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
         }
         if(Array.IndexOf(args,"--drag-feedback-only")>=0||Array.IndexOf(args,"--drag-feedback-real-targets")>=0)
@@ -210,7 +211,7 @@ internal static class Program
             if(explorerRoot!=null)Directory.Delete(explorerRoot);
         }
     }
-    static async Task CheckFeedbackLatency()
+    static async Task CheckFeedbackLatency(bool reverseDrop)
     {
         ProtocolSmoke.Check();
         using var first=Identity("Latency-Controller");using var second=Identity("Latency-Target");using var third=Identity("Latency-Source");
@@ -219,13 +220,19 @@ internal static class Program
         await using var target=new BridgeNode(secondSettings,second,()=>{});
         await using var source=new BridgeNode(thirdSettings,third,()=>{});
         foreach(var node in new[]{controller,target,source})node.LocalDevice=node.LocalDevice with
-        {Width=2560,Height=1440,DropOnRelease=true,CaptureAfterCrossing=true,FileDragProtocol=1,
+        {Width=NativeMethods.GetSystemMetrics(78),Height=NativeMethods.GetSystemMetrics(79),DropOnRelease=true,CaptureAfterCrossing=true,FileDragProtocol=1,
             GeometryId=Guid.NewGuid(),InputEpochId=Guid.NewGuid(),EarlyDragFeedback=true};
         using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(20));
         await controller.StartAsync(stop.Token);await target.StartAsync(stop.Token);await source.StartAsync(stop.Token);
         target.PairingEnabled=source.PairingEnabled=true;
         await controller.ConnectAsync($"127.0.0.1:{secondSettings.Port}",target.PairingKey,stop.Token);
         await controller.ConnectAsync($"127.0.0.1:{thirdSettings.Port}",source.PairingKey,stop.Token);
+        if(reverseDrop)
+        {
+            await CoordinatorSmoke.Check(controller,controller,stop.Token,source,earlyFeedback:true);
+            await CoordinatorSmoke.Check(controller,controller,stop.Token,source,earlyFeedback:true,moveAfterRelease:true);
+            return;
+        }
         await CoordinatorSmoke.Check(controller,target,stop.Token,earlyFeedback:true);
         await CoordinatorSmoke.Check(controller,target,stop.Token,source,earlyFeedback:true);
         await CoordinatorSmoke.Check(controller,target,stop.Token,source,filesFound:false);
