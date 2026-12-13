@@ -21,62 +21,91 @@ public partial class App : Application
             Environment.ExitCode=DragDrop.DesktopDragCapture.RunWorker(args);
             return;
         }
-        Velopack.VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
-        bool startup=DataLocation.IsStartupInvocation(args);
-        bool background=startup||(args.Length>0&&args[0]=="--background");
-        string? startupWarning=null;
-        if(startup&&!PrepareStartup(args,out startupWarning))return;
-        var app=new App{_background=background,_loginStartup=startup,_startupWarning=startupWarning};app.InitializeComponent();app.Run();
+        if (args is [AdministratorStartup.ConfigureArgument, ..])
+        {
+            try { Environment.ExitCode = new AdministratorStartup().Configure(args); }
+            catch (Exception ex) { LogFailure(ex); Environment.ExitCode = 1; }
+            return;
+        }
+        Velopack.VelopackApp.Build().SetAutoApplyOnStartup(false)
+            .OnBeforeUninstallFastCallback(_ => RemoveStartup()).Run();
+        bool scheduled = args is [AdministratorStartup.LoginArgument];
+        bool startup = scheduled || DataLocation.IsStartupInvocation(args);
+        bool background = startup || args is ["--background", ..];
+        string? warning = null;
+        if (startup && !PrepareStartup(scheduled, out warning)) return;
+        var app = new App { _background = background, _loginStartup = startup, _scheduled = scheduled, _startupWarning = warning };
+        app.InitializeComponent();
+        app.Run();
     }
-    private bool _background,_loginStartup;
+    private bool _background,_loginStartup,_scheduled;
     private string? _startupWarning;
-    private static bool PrepareStartup(string[] args,out string? warning)
+
+    private static void RemoveStartup()
     {
-        warning=null;
-        bool elevationChild=args.Length==3&&args[1]==DataLocation.StartupElevationArgument;
-        using var identity=WindowsIdentity.GetCurrent();
-        var sid=identity.User?.Value;
-        bool elevated=new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
-        if(elevationChild&&(!elevated||args[2]!=sid))
-        {
-            MessageBox.Show("管理员自启需要使用当前登录的 Windows 账户。","NekoBridge",MessageBoxButton.OK,MessageBoxImage.Warning);
-            return false;
-        }
-        // The Run entry (including a legacy elevation switch) is not authoritative.
-        // Read the persisted choice even when Explorer launched an older command.
-        (bool enabled,bool administrator) settings;
-        try{settings=DataLocation.ReadStartupPreferences(DataLocation.Resolve());}
-        catch(Exception ex)
-        {
-            LogFailure(ex);
-            MessageBox.Show($"无法读取 NekoBridge 自启设置：{ex.Message}","NekoBridge",MessageBoxButton.OK,MessageBoxImage.Error);
-            return false;
-        }
-        if(elevationChild)return settings.enabled&&settings.administrator;
-        if(!settings.enabled)
-        {
-            // Clean up a stale Run value when the app is configured not to start.
-            try{DataLocation.SyncStartupCommand(Environment.ProcessPath!,false);}
-            catch(Exception ex){LogFailure(ex);}
-            return false;
-        }
-        if(!settings.administrator||elevated)return true;
+        var executable = Environment.ProcessPath!;
         try
         {
-            var start=new ProcessStartInfo(Environment.ProcessPath!)
-            { UseShellExecute=true, Verb="runas" };
-            start.ArgumentList.Add(DataLocation.StartupArgument);
-            start.ArgumentList.Add(DataLocation.StartupElevationArgument);
-            start.ArgumentList.Add(sid??throw new InvalidOperationException("无法读取当前 Windows 账户。"));
-            using var process=Process.Start(start)??throw new InvalidOperationException("Windows 未启动管理员实例。");
-            return false;
+            var command = DataLocation.ReadStartupCommand();
+            var launcher = Path.Combine(Directory.GetParent(AppContext.BaseDirectory.TrimEnd('\\'))!.FullName, "NekoBridge.exe");
+            if (string.Equals(command, DataLocation.StartupCommand(executable,true), StringComparison.OrdinalIgnoreCase)
+                || string.Equals(command, DataLocation.StartupCommand(launcher,true), StringComparison.OrdinalIgnoreCase))
+                DataLocation.SetStartupCommand(null);
         }
-        catch(Win32Exception ex) when(ex.NativeErrorCode==1223)
-        {warning="已取消管理员授权，本次已按普通权限启动。";}
-        catch(Exception ex)
+        catch (Exception ex) { LogFailure(ex); }
+        try { new AdministratorStartup().Remove(executable); }
+        catch (Exception ex) { LogFailure(ex); }
+    }
+
+    private static bool PrepareStartup(bool scheduled, out string? warning)
+    {
+        warning = null;
+        try
+        {
+            var settings = DataLocation.ReadStartupPreferences(DataLocation.Resolve());
+            if (!settings.Enabled || (scheduled && !settings.Administrator))
+            {
+                if (scheduled) new AdministratorStartup().Remove(Environment.ProcessPath!);
+                else DataLocation.SetStartupCommand(null);
+                return false;
+            }
+            if (scheduled)
+            {
+                var task = new AdministratorStartup();
+                if (!task.Registered(Environment.ProcessPath!)) return false;
+                if (!task.Elevated)
+                    warning = "Windows 未授予管理员权限，已按普通权限启动。请检查当前账户权限。";
+                return true;
+            }
+            if (!settings.Administrator) return true;
+        }
+        catch (Exception ex)
         {
             LogFailure(ex);
-            warning="未能以管理员权限自启，本次已按普通权限启动。详情已写入本地日志。";
+            MessageBox.Show($"无法读取或同步 NekoBridge 自启设置：{ex.Message}","NekoBridge",MessageBoxButton.OK,MessageBoxImage.Error);
+            return false;
+        }
+        // Legacy Run entries migrate on their first login. Use the task for
+        // this login too, so a second request for elevation is never needed.
+        try
+        {
+            var task = new AdministratorStartup();
+            if (task.Registered(Environment.ProcessPath!))
+            {
+                DataLocation.SetStartupCommand(null);
+                return false;
+            }
+            if (task.Elevated) return true;
+            task.EnsureRegistered();
+            task.StartAfterMigration();
+            return false;
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        { warning = "已取消授权，已改为普通权限自启。"; }
+        catch (Exception ex)
+        {
+            LogFailure(ex);
+            warning = "无法启用管理员登录任务，已改为普通权限自启。详情已写入本地日志。";
         }
         return true;
     }
@@ -84,8 +113,8 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        _single=new Mutex(true,"Local\\NekoBridge-desktop",out bool created);
-        if(!created){MessageBox.Show("NekoBridge 已在运行，请从系统托盘打开。","NekoBridge");Shutdown();return;}
+        _single=new Mutex(true,DataLocation.InstanceMutex,out bool created);
+        if(!created){if(!_loginStartup)MessageBox.Show("NekoBridge 已在运行，请从系统托盘打开。","NekoBridge");Shutdown();return;}
         DispatcherUnhandledException+=(_,args)=>
         {
             LogFailure(args.Exception);
@@ -96,7 +125,7 @@ public partial class App : Application
         {
             RecordStartup("begin");
             var window=new MainWindow();MainWindow=window;
-            window.RepairStartupRegistration();
+            window.RepairStartupRegistration(_startupWarning != null, _scheduled);
             if(!_background)window.Show();
             else window.InitializeInBackground(_startupWarning);
             RecordStartup("tray-created");
@@ -109,7 +138,7 @@ public partial class App : Application
         {
             using var identity=WindowsIdentity.GetCurrent();
             bool elevated=new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
-            var mode=_loginStartup?"login":_background?"background":"manual";
+            var mode=_scheduled?"scheduled":_loginStartup?"login":_background?"background":"manual";
             var directory=DataLocation.Resolve();
             Directory.CreateDirectory(directory);
             var log=Path.Combine(directory,"startup-diagnostics.log");

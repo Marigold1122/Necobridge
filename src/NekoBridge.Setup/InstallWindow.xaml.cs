@@ -54,10 +54,12 @@ public partial class InstallWindow:Window
             await InstallPayload(install);
             StatusText.Text="正在保存目录设置…";
             DataLocation.Save(data,install);
-            RepairStartup(data,install);
+            string? startupWarning = null;
+            try { RepairStartup(data,install); }
+            catch (Exception ex) { startupWarning = "开机启动项同步失败，请启动应用检查设置。" + ex.Message; }
             _installed=install;_finished=true;InstallButton.Content="启动 NekoBridge";CancelButton.Content="完成";
             CompletedPaths.Text="程序："+install+"\n数据："+data;
-            StatusText.Text="安装完成。";
+            StatusText.Text="安装完成。" + startupWarning;
         }
         catch(Exception ex)
         {
@@ -104,7 +106,21 @@ public partial class InstallWindow:Window
     private static void RepairStartup(string data,string install)
     {
         var settings=DataLocation.ReadStartupPreferences(data);
-        DataLocation.SyncStartupCommand(Path.Combine(install,"NekoBridge.exe"),settings.Enabled);
+        var executable=Path.Combine(install,"current","NekoBridge.exe");
+        if (settings.Administrator)
+        {
+            var task = new AdministratorStartup();
+            if (task.Registered(executable))
+            {
+                DataLocation.SyncStartupCommand(executable, false);
+                return;
+            }
+            // A different installation must not take over the next login.
+            DataLocation.SyncStartupCommand(executable, true);
+            task.Remove();
+            return;
+        }
+        DataLocation.SyncStartupCommand(executable, settings.Enabled);
     }
     private void LaunchInstalled()
     {

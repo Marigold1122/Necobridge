@@ -5,6 +5,39 @@ static void Check(bool condition,string scenario)
     if(!condition)throw new InvalidOperationException(scenario);
 }
 
+const string signal = @"Local\NekoBridge-StartupSmoke-login";
+if (args is [AdministratorStartup.LoginArgument])
+{
+    if (new AdministratorStartup().Elevated)
+    {
+        using var ready = EventWaitHandle.OpenExisting(signal);
+        ready.Set();
+    }
+    return;
+}
+if (args is ["--task"])
+{
+    var task = new AdministratorStartup();
+    Check(task.Elevated, "isolated task check requires administrator");
+    Check(task.Configure([AdministratorStartup.ConfigureArgument,"invalid"]) == 2, "different user rejected");
+    Check(!task.Registered(Environment.ProcessPath!), "isolated task starts absent");
+    try
+    {
+        task.EnsureRegistered();
+        Check(task.Registered(Environment.ProcessPath!), "registered login task matches");
+        Check(!task.Registered(@"D:\Other\NekoBridge.exe"), "path change detected");
+        task.EnsureRegistered();
+        using var ready = new EventWaitHandle(false, EventResetMode.AutoReset, signal);
+        task.StartAfterMigration();
+        Check(ready.WaitOne(TimeSpan.FromSeconds(12)), "scheduled process started elevated in this session");
+        task.Remove(@"D:\Other\NekoBridge.exe");
+        Check(task.Registered(Environment.ProcessPath!), "unrelated uninstall ignored");
+    }
+    finally { task.Remove(); }
+    Check(!task.Registered(Environment.ProcessPath!), "login task removed");
+    Console.WriteLine("PASS isolated Windows login task registration, reuse, elevated process launch and cleanup");
+}
+
 string exe=@"D:\Program Files (x86)\neko\NekoBridge.exe";
 Check(DataLocation.StartupCommand(exe,true)==$"\"{exe}\" --startup","Run entry launches without an elevation argument");
 Check(DataLocation.StartupCommand(exe,false)==null,"disabled startup has no Run entry");

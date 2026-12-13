@@ -82,8 +82,7 @@ public partial class MainWindow : Window
         SideIp.Text=LocalAddresses();
         LocalPairingAddress.Text=SideIp.Text;
         FootLeft.Text=$"{_state.Settings.DeviceName} · 端口 {_listeningPort}";
-        StartWithWindowsCheck.IsChecked=_state.Settings.StartWithWindows;
-        StartupAdministratorCheck.IsChecked=_state.Settings.StartWithWindowsAsAdministrator;
+        RefreshStartupSwitches();
         DarkCheck.IsChecked=_state.Settings.DarkTheme;
         ApplyTheme(_state.Settings.DarkTheme);
         _tray=new Forms.NotifyIcon{Text="NekoBridge · 局域网键鼠共享",Icon=new System.Drawing.Icon(Application.GetResourceStream(new Uri("pack://application:,,,/Assets/nekobridge.ico")).Stream),Visible=true};
@@ -112,10 +111,32 @@ public partial class MainWindow : Window
         StartNode();
         if(startupWarning!=null)NotifyStartupWarning(startupWarning);
     }
-    internal void RepairStartupRegistration()
+    internal void RepairStartupRegistration(bool useNormalStartup, bool scheduled)
     {
-        try{DataLocation.SyncStartupCommand(Environment.ProcessPath!,_state.Settings.StartWithWindows);}
-        catch(Exception ex)
+        var settings = _state.Settings;
+        bool administrator = settings.StartWithWindows && settings.StartWithWindowsAsAdministrator;
+        try
+        {
+            if (administrator && !useNormalStartup && !scheduled)
+            {
+                try { new AdministratorStartup().EnsureRegistered(); }
+                catch (Exception ex)
+                {
+                    App.LogFailure(ex);
+                    NotifyStartupWarning("管理员自启未获授权或注册失败，已改为普通权限自启。可在设置中重新开启。");
+                    useNormalStartup = true;
+                }
+            }
+            DataLocation.SyncStartupCommand(Environment.ProcessPath!, settings.StartWithWindows && (!administrator || useNormalStartup));
+            if (useNormalStartup)
+            {
+                settings.StartWithWindowsAsAdministrator = false;
+                _state.Save();
+                RefreshStartupSwitches();
+                new AdministratorStartup().Remove(Environment.ProcessPath!);
+            }
+        }
+        catch (Exception ex)
         {
             App.LogFailure(ex);
             NotifyStartupWarning("无法同步 Windows 开机启动项，详情已写入本地日志。");
@@ -310,30 +331,54 @@ public partial class MainWindow : Window
         TransferBar.Width=ActualWidth*(p.TotalBytes>0?Math.Clamp(p.Bytes/(double)p.TotalBytes,0,1):0);
     }
     private static string FormatBytes(long bytes)=>bytes>=1073741824?$"{bytes/1073741824d:F2} GB":bytes>=1048576?$"{bytes/1048576d:F1} MB":bytes>=1024?$"{bytes/1024d:F1} KB":$"{bytes} B";
-    private void Startup_Changed(object sender,RoutedEventArgs e)
+    private void RefreshStartupSwitches()
     {
-        if(!_uiReady)return;
-        var settings=_state.Settings;
-        bool previous=settings.StartWithWindows,previousAdministrator=settings.StartWithWindowsAsAdministrator;
+        bool ready = _uiReady;
+        _uiReady = false;
+        StartWithWindowsCheck.IsChecked = _state.Settings.StartWithWindows;
+        StartupAdministratorCheck.IsChecked = _state.Settings.StartWithWindows && _state.Settings.StartWithWindowsAsAdministrator;
+        _uiReady = ready;
+    }
+
+    private void Startup_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_uiReady) return;
+        var settings = _state.Settings;
+        bool previous = settings.StartWithWindows;
+        bool previousAdministrator = settings.StartWithWindowsAsAdministrator;
+        bool startup = StartWithWindowsCheck.IsChecked == true;
+        bool administrator = startup && StartupAdministratorCheck.IsChecked == true;
         try
         {
-            bool startup=StartWithWindowsCheck.IsChecked==true;
-            bool administrator=StartupAdministratorCheck.IsChecked==true;
-            var previousCommand=DataLocation.ReadStartupCommand();
-            DataLocation.SetStartupCommand(DataLocation.StartupCommand(Environment.ProcessPath!,startup));
-            settings.StartWithWindows=startup;
-            settings.StartWithWindowsAsAdministrator=administrator;
-            try{_state.Save();}
-            catch{DataLocation.SetStartupCommand(previousCommand);throw;}
+            var previousCommand = DataLocation.ReadStartupCommand();
+            var task = new AdministratorStartup();
+            if (administrator) task.EnsureRegistered();
+            try
+            {
+                DataLocation.SyncStartupCommand(Environment.ProcessPath!, startup && !administrator);
+                settings.StartWithWindows = startup;
+                settings.StartWithWindowsAsAdministrator = administrator;
+                _state.Save();
+                if (previous && previousAdministrator && !administrator) task.Remove();
+            }
+            catch
+            {
+                settings.StartWithWindows = previous;
+                settings.StartWithWindowsAsAdministrator = previousAdministrator;
+                DataLocation.SetStartupCommand(previousCommand);
+                if (administrator && !(previous && previousAdministrator)) task.Remove(Environment.ProcessPath!);
+                _state.Save();
+                throw;
+            }
         }
-        catch(Exception ex)
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        { ShowOperationStatus("已取消管理员自启授权。"); }
+        catch (Exception ex)
         {
-            settings.StartWithWindows=previous;settings.StartWithWindowsAsAdministrator=previousAdministrator;
-            _uiReady=false;
-            StartWithWindowsCheck.IsChecked=previous;StartupAdministratorCheck.IsChecked=previousAdministrator;
-            _uiReady=true;
-            ShowNotice("开机启动设置失败",ex.Message,false);
+            App.LogFailure(ex);
+            ShowNotice("开机启动设置失败", ex.Message, false);
         }
+        finally { RefreshStartupSwitches(); }
     }
     private nint WindowMessages(nint hwnd,int message,nint wParam,nint lParam,ref bool handled)
     {
