@@ -118,7 +118,7 @@ internal sealed class InputRouter : IDisposable
     }
     internal void SetPaused(bool value)
     {
-        lock(_gate){_paused=value;if(value){ReturnLocalLocked();ReleaseReceivedLocked();_owner=Guid.Empty;}}
+        lock(_gate){_paused=value;if(value)ReclaimLocalLocked();}
     }
     internal static bool IsParkedReplay(PhysicalInput input,bool parked)
         => parked&&input.SourceInjected&&input.Kind=="move";
@@ -187,7 +187,7 @@ internal sealed class InputRouter : IDisposable
                 _lastLocalInputSequence=physicalSequence;
             if(e.Kind=="emergency")
             {
-                _leftDown=false;ReturnLocalLocked();ReleaseReceivedLocked();_owner=Guid.Empty;
+                _leftDown=false;ReclaimLocalLocked();
                 EmergencyReturned?.Invoke();return false;
             }
             if(!_paused&&IsLocalTakeover(e,_owner!=Guid.Empty))
@@ -595,6 +595,14 @@ internal sealed class InputRouter : IDisposable
         }
     }
     internal void ReturnLocal(){lock(_gate)ReturnLocalLocked();}
+    private void ReclaimLocalLocked()
+    {
+        ReturnLocalLocked();
+        var owner=_owner;
+        _owner=Guid.Empty;
+        ReleaseReceivedLocked();
+        if(owner!=Guid.Empty)Queue(owner,new ControlMessage{Kind="yield"});
+    }
     private void ReturnLocalLocked(bool notifyPeer=true)
     {
         _generation++;
@@ -602,7 +610,9 @@ internal sealed class InputRouter : IDisposable
         CancelHeldRemoteSourceLocked();
         RestoreParking();
         bool returning=_active!=_node.LocalId;
-        if(returning&&notifyPeer)_outbox.Writer.TryWrite((_active,new ControlMessage{Kind="leave"}));
+        // Do not recurse through Queue on a full channel during recovery.
+        if(returning&&notifyPeer&&!_outbox.Writer.TryWrite((_active,NextInput(new ControlMessage{Kind="leave"},ref _inputSequence))))
+            _log("无法发送离开通知：输入队列已满或已关闭。");
         _active=_node.LocalId;_edgePending=false;_dragStarting=false;_move=null;_dragCrossingBlocked=_leftDown;
         _edgeRetreated=false;_pendingLocalEdge=LayoutSide.None;
         _timer.Change(100,100);
@@ -621,6 +631,12 @@ internal sealed class InputRouter : IDisposable
         NativeMethods.InjectKey(0x1B,0,true,false);
         NativeMethods.InjectMouse(0,0,4);
     }
+    // A connected peer can keep suppressing local clicks after we lost ownership.
+    // Reject a fresh press explicitly, never feed back on yield/leave or idle traffic.
+    internal static bool ShouldYield(bool paused,Guid owner,Guid peer,ControlMessage m)
+        => m.Kind=="enter" ? paused || (owner!=Guid.Empty&&owner!=peer)
+            : (paused||owner!=peer) && (m.Kind is "button" or "key") && (m.Flags&1)==0;
+
     internal void Accept(Guid peer,ControlMessage m)
     {
         lock(_gate)
@@ -636,11 +652,11 @@ internal sealed class InputRouter : IDisposable
                 _incomingSequences[peer]=(scope,m.InputSequence);
             }
             if(m.Kind=="yield") { if(_active==peer)ReturnLocalLocked(); return; }
+            if(ShouldYield(_paused,_owner,peer,m)){Queue(peer,new ControlMessage{Kind="yield"});return;}
             if(_paused)return;
             if(m.Kind=="keepalive"&&_parkController==peer){_parkHeartbeat=DateTime.UtcNow;return;}
             if(m.Kind=="enter")
             {
-                if(_owner!=Guid.Empty&&_owner!=peer) {Queue(peer,new ControlMessage{Kind="yield"});return;}
                 if(_heldSourceOwner!=Guid.Empty&&_heldSourceOwner!=peer)CancelHeldRemoteSourceLocked();
                 if(_active!=_node.LocalId)ReturnLocalLocked();
                 if(_owner!=peer)_reportedReceiverReplay=false;
@@ -722,11 +738,13 @@ internal sealed class InputRouter : IDisposable
         if(!preserveLeft)RemoteLeftChanged?.Invoke(false);
     }
     internal void SendOrdered(Guid peer,ControlMessage message){lock(_gate){FlushMoveLocked();Queue(peer,message);}}
+    internal static ControlMessage NextInput(ControlMessage message,ref long sequence)
+        => message with {InputSequence=checked(++sequence)};
     private long Queue(Guid peer,ControlMessage message)
     {
         if(message.Kind is "enter" or "leave" or "move" or "button" or "key" or "wheel" or "yield")
         {
-            message=message with {InputSequence=checked(++_inputSequence)};
+            message=NextInput(message,ref _inputSequence);
             if(message.FileGesture==null&&_fileDragId!=Guid.Empty)
                 message=message with {FileGesture=new FileDragInput(_fileDragId,_fileDragSource)};
         }

@@ -92,3 +92,25 @@ InputRouter.RecordButton(pressed,2,false);
 if(!pressed.Contains(2))throw new Exception("Real held right button lost");
 if(!InputRouter.RecordButton(pressed,2,true)||InputRouter.RecordButton(pressed,2,true))throw new Exception("Raw/LL release deduplication failed");
 Console.WriteLine("PASS wheel consumed UP, with/without later left click, held right and Raw/LL release deduplication");
+
+// Only reject a conflicting entry or an unowned press. No yield feedback loop.
+{
+    var peer=Guid.NewGuid();
+    bool Reject(string kind,Guid owner,bool paused=false,int flags=0)
+        => InputRouter.ShouldYield(paused,owner,peer,new NekoBridge.Core.ControlMessage{Kind=kind,Flags=flags});
+    if(!Reject("enter",Guid.Empty,true)||!Reject("enter",Guid.NewGuid())||Reject("enter",Guid.Empty))
+        throw new Exception("Paused or conflicting ownership entry");
+    foreach(var kind in new[]{"button","key"})
+        if(!Reject(kind,Guid.Empty)||!Reject(kind,peer,true)||Reject(kind,peer)||Reject(kind,Guid.Empty,false,1))
+            throw new Exception("Lost-owner press recovery: "+kind);
+    foreach(var kind in new[]{"move","leave","yield","keepalive"})
+        if(Reject(kind,Guid.Empty,true))throw new Exception("Unexpected yield: "+kind);
+    long seq=17;
+    foreach(var kind in new[]{"yield","leave"})
+    {
+        long expected=seq+1;
+        if(InputRouter.NextInput(new NekoBridge.Core.ControlMessage{Kind=kind},ref seq).InputSequence!=expected||seq!=expected)
+            throw new Exception("Missing recovery input sequence");
+    }
+    Console.WriteLine("PASS paused entry, lost-owner click/key recovery and sequenced handback");
+}
