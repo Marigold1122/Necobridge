@@ -13,9 +13,10 @@ public partial class MainWindow
         if(_quitting)return;
         try
         {
-            _historyWindow??=new HistoryWindow(_historyStore,_historyBridge,ClipboardSettings,_lifetime.Token);
+            _router.HistoryEvent("请求显示或切换",false);
+            _historyWindow??=new HistoryWindow(_historyStore,_historyBridge,ClipboardSettings,_lifetime.Token,_router.HistoryEvent);
             if(_historyWindow.IsWorking)return;
-            if(_historyWindow.IsVisible&&!settings){_historyWindow.Hide();return;}
+            if(_historyWindow.IsVisible&&!settings){_historyWindow.HidePanel("再次触发");return;}
             await _historyWindow.OpenAsync(settings);
         }
         catch(Exception ex){ShowNotice("剪贴板历史",ex.Message,false);}

@@ -19,6 +19,7 @@ internal sealed class InputRouter : IDisposable
     private readonly InputHooks _hooks;
     private readonly InputDiagnostics? _trace;
     internal void SetDiagnosticShortcut(uint modifiers,uint key)=>_trace?.SetShortcut(modifiers,key);
+    internal void HistoryEvent(string reason,bool alert)=>_trace?.Record(alert?"history-flash":"history",source:reason);
     private string InputState()
     {
         if(!Monitor.TryEnter(_gate))return "busy";

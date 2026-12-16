@@ -66,6 +66,7 @@ internal sealed class InputHooks : IDisposable
             int button=message switch{0x201 or 0x202=>1,0x204 or 0x205=>2,_=>0};
             bool up=message is 0x202 or 0x205;
             string source=m.ExtraInfo==NativeMethods.Marker?"Neko":m.ExtraInfo==0x53544152?"StarPie":(m.Flags&1)!=0?"injected":"local";
+            if(button!=0&&!up)_trace?.Press(m.Position.X,m.Position.Y,button==1);
             if(button!=0)_trace?.Record("observed",button,up,source:source);
             if(ShouldForward(m.ExtraInfo))
             {

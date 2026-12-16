@@ -15,13 +15,30 @@ public partial class HistoryWindow:Window
     private readonly System.Threading.SemaphoreSlim _thumbnailGate=new(2,2);
     private readonly System.Collections.Generic.HashSet<Image> _thumbnailImages=new();
     private bool _dialog;
-    internal bool IsWorking=>_model.Busy;
-    internal HistoryWindow(HistoryStore store,HistoryBridge bridge,ClipboardSettingsModel clipboardSettings,System.Threading.CancellationToken lifetime)
+    private readonly Action<string,bool>? _trace;
+    private long _shownAt;
+    private bool _hiding;
+    internal void HidePanel(string reason)
     {
+        if(_hiding||!IsVisible)return;
+        _hiding=true;
+        try
+        {
+            long age=Environment.TickCount64-_shownAt;
+            _trace?.Invoke($"隐藏 原因={reason} 显示时长={age}ms",reason=="失焦"&&age<=1000);
+            Hide();
+        }
+        finally{_hiding=false;}
+    }
+    internal bool IsWorking=>_model.Busy;
+    internal HistoryWindow(HistoryStore store,HistoryBridge bridge,ClipboardSettingsModel clipboardSettings,System.Threading.CancellationToken lifetime,Action<string,bool>? trace=null)
+    {
+        _trace=trace;
+        Activated+=(_,_)=>_trace?.Invoke("已激活",false);
         InitializeComponent();
         _=new HistoryWheelScroll(ClipList);
         _model=new HistoryViewModel(store,bridge,clipboardSettings,Finish,Error,Confirm,lifetime);
-        Closing+=(_,args)=>{if(!lifetime.IsCancellationRequested){args.Cancel=true;Hide();}};
+        Closing+=(_,args)=>{if(!lifetime.IsCancellationRequested){args.Cancel=true;HidePanel("关闭");}};
         DataContext=_model;
         _lifetime=lifetime;
         IsVisibleChanged+=(_,_)=>
@@ -64,7 +81,11 @@ public partial class HistoryWindow:Window
             if(!double.IsNaN(Left))Left=Math.Clamp(Left,topLeft.X,Math.Max(topLeft.X,bottomRight.X-Width));
             if(!double.IsNaN(Top))Top=Math.Clamp(Top,topLeft.Y,Math.Max(topLeft.Y,bottomRight.Y-Height));
         }
-        Show();Activate();ClipList.Focus();
+        _shownAt=Environment.TickCount64;
+        _trace?.Invoke("开始显示",false);
+        Show();
+        bool active=Activate();bool focused=ClipList.Focus();
+        _trace?.Invoke($"激活结果={active} 列表焦点={focused} 可见={IsVisible}",!active&&!IsActive);
     }
     private void ReleaseThumbnail(Image image)
     {
@@ -110,7 +131,7 @@ public partial class HistoryWindow:Window
     }
     private Task Finish()
     {
-        Hide();return Task.CompletedTask;
+        HidePanel("完成操作");return Task.CompletedTask;
     }
     private void Error(string text){_dialog=true;try{MessageBox.Show(IsVisible?this:null,text,"剪贴板历史",MessageBoxButton.OK,MessageBoxImage.Warning);}finally{_dialog=false;}}
     private bool Confirm(string text){_dialog=true;try{return MessageBox.Show(this,text,"剪贴板历史",MessageBoxButton.OKCancel,MessageBoxImage.Question)==MessageBoxResult.OK;}finally{_dialog=false;}}
@@ -155,7 +176,7 @@ public partial class HistoryWindow:Window
     {
         if(_model.Recording)return;
         ICommand? command=null;
-        if(e.Key==Key.Escape){e.Handled=true;if(_model.IsSettingsOpen)_model.CloseSettingsCommand.Execute(null);else Hide();return;}
+        if(e.Key==Key.Escape){e.Handled=true;if(_model.IsSettingsOpen)_model.CloseSettingsCommand.Execute(null);else HidePanel("Esc");return;}
         if(e.OriginalSource is TextBox)return;
         if(e.Key==Key.Enter)command=_model.CopyCommand;
         else if(e.Key==Key.Delete)command=_model.DeleteCommand;
@@ -163,7 +184,12 @@ public partial class HistoryWindow:Window
         else if(e.Key==Key.S&&Keyboard.Modifiers==ModifierKeys.Control)command=_model.SaveCopyCommand;
         if(command!=null){e.Handled=true;command.Execute(null);}
     }
-    private void OnWindowDeactivated(object? sender,EventArgs e){if(!_dialog&&!_model.Busy)Hide();}
+    private void OnWindowDeactivated(object? sender,EventArgs e)
+    {
+        if(_hiding)return;
+        if(!_dialog&&!_model.Busy)HidePanel("失焦");
+        else _trace?.Invoke("失焦但对话框或操作进行中",false);
+    }
     private void OnWindowDrag(object sender,MouseButtonEventArgs e)
     {
         if(e.OriginalSource is System.Windows.DependencyObject origin)

@@ -25,12 +25,18 @@ internal static class DiagnosticSmoke
             d.Packet("sent",packet with{Kind="move",InputSequence=888888});
             d.KeyActivity();d.KeyActivity();d.Step(t,false,false,0,"0",false);
             if(folder.GetFiles().Length!=0)throw new Exception("Idle disk writes");
-            d.Mark();d.Step(t+200,false,false,0,"0",false);
+            d.Record("history-flash",source:"隐藏 原因=失焦");
+            d.Record("焦点预警",source:"前台切换");
+            d.Record("点击后",source:"前台与命中不同");
+            d.Step(t+100,false,false,0,"0",false);
+            string auto=File.ReadAllText(folder.GetFiles("*.txt").Single().FullName);
+            if(!auto.Contains("前台反复切换")||!auto.Contains("快速失焦")||!auto.Contains("隐藏 原因=失焦")||!auto.Contains("点击后前台不同=1"))throw new Exception("Focus alerts");
+            d.Mark();d.Step(t+1200,false,false,0,"0",false);
             string Read()=>File.ReadAllText(folder.GetFiles("*.txt").Single().FullName);
             string snap=Read();
             if(!snap.Contains("快照")||!snap.Contains("手动")||snap.Split("seq=135").Length!=5||snap.Split("键盘活动").Length!=2||
                 new[]{"PRIVATE","973145","777777","888888"}.Any(snap.Contains))throw new Exception("Privacy / pipeline");
-            d.Step(t+16000,false,false,0,"0",false);
+            d.Step(t+17000,false,false,0,"0",false);
             if(!Read().Contains("结束")||folder.GetFiles().Length!=1)throw new Exception("Final save");
             for(int i=0;i<3000;i++)d.Record("raw",1,true);
             for(int i=1;i<=21;i++)File.WriteAllText(Path.Combine(folder.FullName,$"input-202001{i:00}-000000-000.txt"),"old");
@@ -40,7 +46,7 @@ internal static class DiagnosticSmoke
             using var failed=new InputDiagnostics(folder.GetFiles().First().FullName,()=>"busy",log.Add,false);
             failed.Record("queue-full");failed.Step(t,false,false,0,"0",false);
             if(!log.Last().Contains("保存失败"))throw new Exception("Disk error not reported");
-            Console.WriteLine("PASS local snapshots, bounded queue, privacy filter, disk failure isolation");
+            Console.WriteLine("PASS focus alerts, history flash, local snapshots, bounded queue, privacy filter, disk failure isolation");
         }
         finally{foreach(var file in folder.GetFiles())file.Delete();folder.Delete();}
     }

@@ -82,6 +82,12 @@ internal sealed class InputDiagnostics : IDisposable
     private readonly Func<string> _route;
     private readonly CancellationTokenSource _stop=new();
     private readonly Task _worker;
+    private readonly WindowWatch? _windows;
+    internal void Press(int x,int y,bool left)=>_windows?.Press(x,y,left);
+    private void WindowEvent(long at,string stage,string detail)
+    {
+        if(!_events.Writer.TryWrite(new(at,stage,Source:detail)))Interlocked.Increment(ref _lost);
+    }
     private int _lost,_activity,_manual;
     private long _mark,_until,_lastSave,_lastKey=-1,_captureSince,_busySince;
     private string? _path,_lastState,_initialProcesses;
@@ -95,6 +101,7 @@ internal sealed class InputDiagnostics : IDisposable
     internal InputDiagnostics(string directory,Func<string> route,Action<string> log,bool start=true)
     {
         _directory=directory;_route=route;_log=log;
+        if(start)_windows=new WindowWatch(WindowEvent);
         _worker=start?Task.Run(Run):Task.CompletedTask;
     }
     private int _shortcut=DefaultShortcut;
@@ -168,6 +175,8 @@ internal sealed class InputDiagnostics : IDisposable
         {
             Add(e);
             if(e.Button is 1 or 2)Alert(_buttons[e.Button-1].Observe(e),e.Button==1?"左键":"右键");
+            if(e.Stage=="焦点预警")Alert("前台反复切换或多次点击未激活");
+            if(e.Stage=="history-flash")Alert("剪贴板激活失败或快速失焦");
             if(e.Stage is "queue-full" or "send-error" or "inject-error" or "timeout" or "reject-owner" or "hook-error" or "receive-error")Alert(e.Stage);
         }
         if(now/1000!=_lastKey&&Interlocked.Exchange(ref _activity,0)!=0)
@@ -217,6 +226,9 @@ internal sealed class InputDiagnostics : IDisposable
         Directory.CreateDirectory(_directory);
         var text=new StringBuilder();
         text.AppendLine($"NekoBridge {typeof(InputDiagnostics).Assembly.GetName().Version} 输入诊断 {(finish?"结束":"快照")} 首标记={_markedAt:O}");
+        text.AppendLine(WindowWatch.Legend);
+        text.AppendLine($"窗口监听={_windows?.Status} 点击后前台不同={_history.Count(e=>e.Stage=="点击后"&&e.Source.Contains("前台与命中不同"))}");
+        foreach(var e in _history.Where(e=>e.Stage is "焦点预警" or "history-flash").TakeLast(6))text.AppendLine($"线索 {e.Time-_mark}ms {e.Source}");
         text.AppendLine($"当前 {_lastState} 队列丢弃(累计)={Volatile.Read(ref _lost)} 曾超容量={_trimmed}");
         foreach(var e in _markers)text.AppendLine($"重点 {e.Time-_mark}ms {e.Source}");
         text.AppendLine($"首标记进程：{_initialProcesses}");
@@ -224,7 +236,7 @@ internal sealed class InputDiagnostics : IDisposable
         text.AppendLine("相对首个标记(ms)；+按下 -松开。hook result=1 表示下游返回非零，不能识别拦截者。routed=本程序接管；sent≠收到，injected≠目标应用响应。序号也用于移动等未记录事件。");
         foreach(var group in _history.Where(e=>e.Button!=0).GroupBy(e=>(e.Stage,e.Button)))
             text.AppendLine($"{group.Key.Stage} {(group.Key.Button==1?"左":"右")} 按/松 {group.Count(e=>!e.Up)}/{group.Count(e=>e.Up)}");
-        foreach(var e in _history)
+        foreach(var e in _history.OrderBy(e=>e.Time))
         {
             text.Append($"{e.Time-_mark,8} {e.Stage} {e.Source}");
             if(e.Button!=0)text.Append($" {(e.Button==1?'L':'R')}{(e.Up?'-':'+')}");
@@ -251,6 +263,7 @@ internal sealed class InputDiagnostics : IDisposable
     }
     public void Dispose()
     {
+        _windows?.Dispose();
         _stop.Cancel();
         try{if(_worker.Wait(500))_stop.Dispose();}
         catch(AggregateException ex){Debug.WriteLine(ex);}
