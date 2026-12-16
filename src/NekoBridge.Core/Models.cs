@@ -9,6 +9,7 @@ public sealed class AppSettings
     public bool ClipboardEnabled { get; set; } = true;
     public bool ClipboardHistoryEnabled { get; set; } = true;
     public string ClipboardHistoryHotkey { get; set; } = "Alt+V";
+    public string InputDiagnosticHotkey { get; set; } = "Ctrl+Alt+F8";
     public bool ClipboardHistoryCaptureImages { get; set; } = true;
     public bool ClipboardHistoryCaptureFiles { get; set; } = true;
     public int ClipboardHistoryDays { get; set; } = 30;

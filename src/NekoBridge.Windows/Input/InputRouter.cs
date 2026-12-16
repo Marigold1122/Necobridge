@@ -18,6 +18,7 @@ internal sealed class InputRouter : IDisposable
     private readonly CancellationTokenSource _stop=new();
     private readonly InputHooks _hooks;
     private readonly InputDiagnostics? _trace;
+    internal void SetDiagnosticShortcut(uint modifiers,uint key)=>_trace?.SetShortcut(modifiers,key);
     private string InputState()
     {
         if(!Monitor.TryEnter(_gate))return "busy";
@@ -720,7 +721,7 @@ internal sealed class InputRouter : IDisposable
                     if(m.X is <1 or >254||m.Y is <0 or >65535||m.Flags is <0 or >3)throw new InvalidOperationException("远端键盘事件无效");
                     if((m.Flags&1)==0)
                     {
-                        if(_receivedKeys.Add(m.X)&&InputDiagnostics.IsMark(m.X,_receivedKeys))_trace?.Mark();
+                        if(_receivedKeys.Add(m.X)&&_trace?.IsMark(m.X,_receivedKeys)==true)_trace?.Mark();
                     }
                     else _receivedKeys.Remove(m.X);
                     NativeMethods.InjectKey(m.X,m.Y,(m.Flags&1)!=0,(m.Flags&2)!=0);break;

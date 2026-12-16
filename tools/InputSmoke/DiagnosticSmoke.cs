@@ -8,8 +8,11 @@ internal static class DiagnosticSmoke
 {
     internal static void Run()
     {
-        if(!InputDiagnostics.IsMark(0x77,[0xA2,0xA5])||!InputDiagnostics.IsMark(0x77,[0x11,0x12])||
-            InputDiagnostics.IsMark(0x77,[0x11])||InputDiagnostics.IsMark(0x76,[0x11,0x12]))throw new Exception("Marker chord");
+        using var keys=new InputDiagnostics("",()=>"",_=>{},false);
+        if(!keys.IsMark(0x77,[0xA2,0xA5])||!keys.IsMark(0x77,[0x11,0x12])||
+            keys.IsMark(0x77,[0x11])||keys.IsMark(0x76,[0x11,0x12])||keys.IsMark(0x77,[0x11,0x12,0x10]))throw new Exception("Marker chord");
+        keys.SetShortcut(6,0x4B);
+        if(!keys.IsMark(0x4B,[0xA3,0xA0])||keys.IsMark(0x77,[0x11,0x12])||keys.IsMark(0x4B,[0x11,0x10,0x5C]))throw new Exception("Custom chord");
         var folder=Directory.CreateTempSubdirectory("NekoInput-");
         try
         {

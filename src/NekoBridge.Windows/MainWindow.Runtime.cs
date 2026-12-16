@@ -54,6 +54,7 @@ public partial class MainWindow : Window
         _state=new LocalState();_listeningPort=_state.Settings.Port;
         _node=new BridgeNode(_state.Settings,_state.Identity,_state.Save);
         _router=new InputRouter(_node,Log,InputDiagnostics.DirectoryPath);
+        InitializeDiagnosticShortcut();
         _node.LocalDevice=new DeviceDescriptor(_state.Settings.Id,_state.Settings.DeviceName,_router.Width,_router.Height,
             DropOnRelease:true,CaptureAfterCrossing:true,FileDragProtocol:FileDragMessage.CurrentVersion,
             GeometryId:Guid.NewGuid(),InputEpochId:Guid.NewGuid(),EarlyDragFeedback:true);

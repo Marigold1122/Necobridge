@@ -97,9 +97,20 @@ internal sealed class InputDiagnostics : IDisposable
         _directory=directory;_route=route;_log=log;
         _worker=start?Task.Run(Run):Task.CompletedTask;
     }
-    internal static bool IsMark(int key,HashSet<int> held)=>key==0x77&&
-        (held.Contains(0xA2)||held.Contains(0xA3)||held.Contains(0x11))&&
-        (held.Contains(0xA4)||held.Contains(0xA5)||held.Contains(0x12));
+    private int _shortcut=DefaultShortcut;
+    internal const int DefaultShortcut=(3<<8)|0x77;
+    internal void SetShortcut(uint modifiers,uint key)=>Volatile.Write(ref _shortcut,(int)((modifiers<<8)|key));
+    internal bool IsMark(int key,HashSet<int> held)
+    {
+        int shortcut=Volatile.Read(ref _shortcut);
+        if(key!=(shortcut&255))return false;
+        int modifiers=0;
+        if(held.Contains(0xA4)||held.Contains(0xA5)||held.Contains(0x12))modifiers|=1;
+        if(held.Contains(0xA2)||held.Contains(0xA3)||held.Contains(0x11))modifiers|=2;
+        if(held.Contains(0xA0)||held.Contains(0xA1)||held.Contains(0x10))modifiers|=4;
+        if(held.Contains(0x5B)||held.Contains(0x5C))modifiers|=8;
+        return modifiers==(shortcut>>8);
+    }
     internal void KeyActivity()=>Interlocked.Exchange(ref _activity,1);
     internal void Mark()=>Interlocked.Exchange(ref _manual,1);
     internal void Record(string stage,int button=0,bool up=false,long seq=0,string source="",int result=0)

@@ -23,6 +23,8 @@ public partial class MainWindow
     private Task SetHistoryHotkey(string shortcut)
     {
         if(_historyHotkey==null)throw new InvalidOperationException("快捷键尚未初始化。");
+        if(HistoryHotkey.Parse(shortcut).Canonical.Equals(_state.Settings.InputDiagnosticHotkey,StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("该组合键已用于输入诊断，请选择其他快捷键。");
         string previous=_state.Settings.ClipboardHistoryHotkey;
         _historyHotkey.Set(shortcut);
         try{_state.Settings.ClipboardHistoryHotkey=_historyHotkey.Shortcut;_state.Save();}

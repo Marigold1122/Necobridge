@@ -124,7 +124,7 @@ internal sealed class InputHooks : IDisposable
                 bool ctrl=_physicalKeys.Contains(0xA2)||_physicalKeys.Contains(0xA3)||_physicalKeys.Contains(0x11);
                 bool alt=_physicalKeys.Contains(0xA4)||_physicalKeys.Contains(0xA5)||_physicalKeys.Contains(0x12);
                 // Observe only; never reserve or swallow the external recorder's shortcut.
-                if(first&&InputDiagnostics.IsMark(vk,_physicalKeys))_trace?.Mark();
+                if(first&&_trace?.IsMark(vk,_physicalKeys)==true)_trace?.Mark();
                 try
                 {
                     if(!up && ctrl && alt && (vk==0x13 || vk==0x24))
