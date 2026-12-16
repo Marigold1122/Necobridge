@@ -17,6 +17,17 @@ internal sealed class InputRouter : IDisposable
     private readonly Channel<(Guid Peer,ControlMessage Message)> _outbox=Channel.CreateBounded<(Guid,ControlMessage)>(new BoundedChannelOptions(512){SingleReader=true,FullMode=BoundedChannelFullMode.Wait});
     private readonly CancellationTokenSource _stop=new();
     private readonly InputHooks _hooks;
+    private readonly InputDiagnostics? _trace;
+    private string InputState()
+    {
+        if(!Monitor.TryEnter(_gate))return "busy";
+        try
+        {
+            var role=_paused?"paused":_active!=_node.LocalId?"controller":_owner!=Guid.Empty?"receiver":"local";
+            return $"role={role} physicalLR={_physicalButtons.Contains(1)}/{_physicalButtons.Contains(2)} receivedLR={_receivedButtons.Contains(1)}/{_receivedButtons.Contains(2)} drag={_fileDragId!=Guid.Empty} parked={_parkController!=Guid.Empty}";
+        }
+        finally{Monitor.Exit(_gate);}
+    }
     private readonly System.Threading.Timer _timer;
     private readonly Task _sender;
     private readonly HashSet<int> _receivedKeys=new();
@@ -90,12 +101,14 @@ internal sealed class InputRouter : IDisposable
     }
     internal bool EdgeRetreated {get{lock(_gate)return _edgeRetreated;}}
     internal Task Ready=>_hooks.Ready;
-    internal InputRouter(BridgeNode node,Action<string> log)
+    internal InputRouter(BridgeNode node,Action<string> log,string? diagnostics=null)
     {
         _node=node;_log=log;_active=node.LocalId;
         _node.PeersChanged+=OnPeersChanged;
         _parking=new CursorParking(log);
-        _hooks=new InputHooks(HandlePhysical,log);
+        if(diagnostics!=null&&!File.Exists(Path.Combine(diagnostics,"disabled")))
+            _trace=new InputDiagnostics(diagnostics,InputState,log);
+        _hooks=new InputHooks(HandlePhysical,log,_trace);
         _sender=Task.Run(SendLoopAsync);
         _timer=new System.Threading.Timer(Tick,null,100,100);
     }
@@ -611,8 +624,12 @@ internal sealed class InputRouter : IDisposable
         RestoreParking();
         bool returning=_active!=_node.LocalId;
         // Do not recurse through Queue on a full channel during recovery.
-        if(returning&&notifyPeer&&!_outbox.Writer.TryWrite((_active,NextInput(new ControlMessage{Kind="leave"},ref _inputSequence))))
-            _log("无法发送离开通知：输入队列已满或已关闭。");
+        if(returning&&notifyPeer)
+        {
+            var leave=NextInput(new ControlMessage{Kind="leave"},ref _inputSequence);
+            if(_outbox.Writer.TryWrite((_active,leave)))_trace?.Packet("queued",leave);
+            else{_trace?.Record("queue-full");_log("无法发送离开通知：输入队列已满或已关闭。");}
+        }
         _active=_node.LocalId;_edgePending=false;_dragStarting=false;_move=null;_dragCrossingBlocked=_leftDown;
         _edgeRetreated=false;_pendingLocalEdge=LayoutSide.None;
         _timer.Change(100,100);
@@ -639,6 +656,12 @@ internal sealed class InputRouter : IDisposable
 
     internal void Accept(Guid peer,ControlMessage m)
     {
+        _trace?.Packet("received",m);
+        try{AcceptCore(peer,m);}
+        catch{_trace?.Record("receive-error",seq:m.InputSequence);throw;}
+    }
+    private void AcceptCore(Guid peer,ControlMessage m)
+    {
         lock(_gate)
         {
             if(m.Kind is "enter" or "leave" or "move" or "button" or "key" or "wheel" or "yield"
@@ -646,13 +669,13 @@ internal sealed class InputRouter : IDisposable
             {
                 Guid scope=controller.InputEpochId;
                 if(m.InputSequence<=0)throw new InvalidDataException("输入缺少序号。");
-                if(_incomingSequences.TryGetValue(peer,out var previous)&&previous.Scope==scope&&m.InputSequence<=previous.Sequence)return;
+                if(_incomingSequences.TryGetValue(peer,out var previous)&&previous.Scope==scope&&m.InputSequence<=previous.Sequence){_trace?.Packet("stale",m);return;}
                 if((!_incomingSequences.TryGetValue(peer,out previous)||previous.Scope!=scope)&&m.Kind is not ("enter" or "yield"))
                     throw new InvalidDataException("新的输入实例必须先进入屏幕。");
                 _incomingSequences[peer]=(scope,m.InputSequence);
             }
             if(m.Kind=="yield") { if(_active==peer)ReturnLocalLocked(); return; }
-            if(ShouldYield(_paused,_owner,peer,m)){Queue(peer,new ControlMessage{Kind="yield"});return;}
+            if(ShouldYield(_paused,_owner,peer,m)){_trace?.Record("reject-owner",seq:m.InputSequence);Queue(peer,new ControlMessage{Kind="yield"});return;}
             if(_paused)return;
             if(m.Kind=="keepalive"&&_parkController==peer){_parkHeartbeat=DateTime.UtcNow;return;}
             if(m.Kind=="enter")
@@ -666,7 +689,7 @@ internal sealed class InputRouter : IDisposable
                 ObserveLocalPointer(Left+Math.Clamp(m.X,0,Width-1),Top+Math.Clamp(m.Y,0,Height-1));
                 return;
             }
-            if(_owner!=peer)return;
+            if(_owner!=peer){_trace?.Packet("not-owner",m);return;}
             _lastIncoming=DateTime.UtcNow;
             switch(m.Kind)
             {
@@ -695,7 +718,11 @@ internal sealed class InputRouter : IDisposable
                     break;
                 case "key":
                     if(m.X is <1 or >254||m.Y is <0 or >65535||m.Flags is <0 or >3)throw new InvalidOperationException("远端键盘事件无效");
-                    if((m.Flags&1)==0)_receivedKeys.Add(m.X);else _receivedKeys.Remove(m.X);
+                    if((m.Flags&1)==0)
+                    {
+                        if(_receivedKeys.Add(m.X)&&InputDiagnostics.IsMark(m.X,_receivedKeys))_trace?.Mark();
+                    }
+                    else _receivedKeys.Remove(m.X);
                     NativeMethods.InjectKey(m.X,m.Y,(m.Flags&1)!=0,(m.Flags&2)!=0);break;
                 case "button":
                     if(m.Data is <1 or >5||m.Flags is <0 or >1)throw new InvalidOperationException("远端鼠标事件无效");
@@ -710,7 +737,8 @@ internal sealed class InputRouter : IDisposable
                     if(m.Data==1&&up&&_heldSourceOwner==peer)
                     {_heldSourceOwner=Guid.Empty;_heldSourceId=Guid.Empty;_heldSessionSource=false;_heldSessionCancelPending=false;}
                     if(up)_receivedButtons.Remove(m.Data);else _receivedButtons.Add(m.Data);
-                    try{InjectButton(m.Data,up);}
+                    try{InjectButton(m.Data,up);_trace?.Packet("injected",m);}
+                    catch{_trace?.Packet("inject-error",m);throw;}
                     finally{if(m.Data==1)RemoteLeftChanged?.Invoke(!up);}
                     break;
                 case "wheel":if(m.Data is >=-32768 and <=32767)NativeMethods.InjectMouse(0,0,m.Flags==1?0x1000u:0x800u,unchecked((uint)m.Data));break;
@@ -732,7 +760,8 @@ internal sealed class InputRouter : IDisposable
         {
             if((preserveLeft||_heldSessionSource)&&button==1)continue;
             _receivedButtons.Remove(button);
-            try{InjectButton(button,true);}catch(Exception ex){_log(ex.Message);}
+            try{InjectButton(button,true);if(button<=2)_trace?.Record("cleanup",button,true);}
+            catch(Exception ex){_trace?.Record("inject-error");_log(ex.Message);}
         }
         _receivedKeys.Clear();
         if(!preserveLeft)RemoteLeftChanged?.Invoke(false);
@@ -750,10 +779,12 @@ internal sealed class InputRouter : IDisposable
         }
         if(!_outbox.Writer.TryWrite((peer,message)))
         {
+            _trace?.Record("queue-full");
             _log("输入队列已满，已停止远程控制以避免粘键。");
             ReturnLocalLocked(notifyPeer:false);
             return 0;
         }
+        _trace?.Packet("queued",message);
         return message.InputSequence;
     }
     private void FlushMoveLocked(){if(_move is {} m){Queue(m.Peer,m.Message);_move=null;}}
@@ -776,6 +807,7 @@ internal sealed class InputRouter : IDisposable
             if(_active!=_node.LocalId&&!_node.IsConnected(_active))ReturnLocalLocked();
             if(_owner!=Guid.Empty&&((DateTime.UtcNow-_lastIncoming).TotalSeconds>2||!_node.IsConnected(_owner)))
             {
+                _trace?.Record("timeout");
                 CancelHeldRemoteSourceLocked();CancelDragRequested?.Invoke();ReleaseReceivedLocked();_owner=Guid.Empty;RestoreParking();_log("输入心跳超时，已释放所有远端按键。");
             }
         }
@@ -786,10 +818,11 @@ internal sealed class InputRouter : IDisposable
         {
             await foreach(var item in _outbox.Reader.ReadAllAsync(_stop.Token))
             {
-                try{await _node.SendAsync(item.Peer,item.Message,_stop.Token).ConfigureAwait(false);}
+                try{await _node.SendAsync(item.Peer,item.Message,_stop.Token).ConfigureAwait(false);_trace?.Packet("sent",item.Message);}
                 catch(OperationCanceledException)when(_stop.IsCancellationRequested){break;}
                 catch(Exception ex)
                 {
+                    _trace?.Record("send-error",seq:item.Message.InputSequence);
                     lock(_gate){if(_active==item.Peer)ReturnLocalLocked();}
                     _log($"控制连接失败：{ex.Message}");
                 }
@@ -800,7 +833,7 @@ internal sealed class InputRouter : IDisposable
     public void Dispose()
     {
         lock(_gate){if(_disposed)return;ReturnLocalLocked();ReleaseReceivedLocked();_disposed=true;}
-        _timer.Dispose();_hooks.Dispose();_parking.Dispose();_outbox.Writer.TryComplete();
+        _timer.Dispose();_hooks.Dispose();_trace?.Dispose();_parking.Dispose();_outbox.Writer.TryComplete();
         _node.PeersChanged-=OnPeersChanged;
         _stop.Cancel();
         try{_sender.GetAwaiter().GetResult();}catch(OperationCanceledException){}

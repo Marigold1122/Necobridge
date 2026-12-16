@@ -10,8 +10,10 @@ internal sealed class MouseButtonRecovery : Forms.NativeWindow,IDisposable
 {
     private readonly Action<int> _release;
     private readonly Action<string> _log;
-    internal MouseButtonRecovery(Action<int> release,Action<string> log)
+    private readonly InputDiagnostics? _trace;
+    internal MouseButtonRecovery(Action<int> release,Action<string> log,InputDiagnostics? trace=null)
     {
+        _trace=trace;
         _release=release;_log=log;
         CreateHandle(new Forms.CreateParams{Caption="NekoBridge button recovery",Parent=new nint(-3)});
         var devices=new[]{new Device{Page=1,Usage=2,Flags=0x100,Target=Handle}};
@@ -35,10 +37,13 @@ internal sealed class MouseButtonRecovery : Forms.NativeWindow,IDisposable
                         if(GetRawInputData(m.LParam,0x10000003,buffer,ref size,header)==uint.MaxValue)
                             throw new Win32Exception(Marshal.GetLastWin32Error());
                         var h=Marshal.PtrToStructure<Header>(buffer);
-                        if(h.Type==0&&h.Device!=0)
+                        if(h.Type==0)
                         {
                             ushort flags=unchecked((ushort)Marshal.ReadInt16(buffer,(int)header+4));
-                            for(int button=1;button<=5;button++)
+                            if(_trace!=null&&(flags&15)!=0)
+                                for(int bit=0;bit<4;bit++)
+                                    if((flags&(1<<bit))!=0)_trace.Record("raw",bit/2+1,(bit&1)!=0,source:h.Device==0?"unknown":"device");
+                            if(h.Device!=0)for(int button=1;button<=5;button++)
                                 if((flags&(1<<(button*2-1)))!=0)_release(button);
                         }
                     }

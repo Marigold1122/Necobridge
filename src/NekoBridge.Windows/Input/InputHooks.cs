@@ -13,6 +13,7 @@ internal readonly record struct PhysicalInput(string Kind,int X=0,int Y=0,int Da
 
 internal sealed class InputHooks : IDisposable
 {
+    private readonly InputDiagnostics? _trace;
     private readonly Func<PhysicalInput,bool> _handle;
     private readonly Action<string> _log;
     private readonly NativeMethods.HookProc _mouseCallback;
@@ -25,8 +26,9 @@ internal sealed class InputHooks : IDisposable
     private bool _disposed;
     private readonly HashSet<int> _physicalKeys = new();
 
-    internal InputHooks(Func<PhysicalInput,bool> handle,Action<string> log)
+    internal InputHooks(Func<PhysicalInput,bool> handle,Action<string> log,InputDiagnostics? trace=null)
     {
+        _trace=trace;
         _handle=handle; _log=log; _mouseCallback=MouseCallback; _keyCallback=KeyCallback;
         _thread=new Thread(Run){ IsBackground=true,Name="NekoBridge input hooks" };
         _thread.SetApartmentState(ApartmentState.STA);
@@ -42,7 +44,7 @@ internal sealed class InputHooks : IDisposable
             _mouse=NativeMethods.SetWindowsHookEx(14,_mouseCallback,NativeMethods.GetModuleHandle(null),0);
             _keyboard=NativeMethods.SetWindowsHookEx(13,_keyCallback,NativeMethods.GetModuleHandle(null),0);
             if(_mouse==0 || _keyboard==0) throw new Win32Exception(Marshal.GetLastWin32Error(),"无法注册键鼠钩子");
-            using var recovery=new MouseButtonRecovery(button=>_handle(new PhysicalInput("rawButtonUp",Data:button,Flags:1)),_log);
+            using var recovery=new MouseButtonRecovery(button=>_handle(new PhysicalInput("rawButtonUp",Data:button,Flags:1)),_log,_trace);
             _ready.TrySetResult();
             Forms.Application.Run();
         }
@@ -61,6 +63,10 @@ internal sealed class InputHooks : IDisposable
         if(code>=0)
         {
             var m=Marshal.PtrToStructure<NativeMethods.MouseHook>(data);
+            int button=message switch{0x201 or 0x202=>1,0x204 or 0x205=>2,_=>0};
+            bool up=message is 0x202 or 0x205;
+            string source=m.ExtraInfo==NativeMethods.Marker?"Neko":m.ExtraInfo==0x53544152?"StarPie":(m.Flags&1)!=0?"injected":"local";
+            if(button!=0)_trace?.Record("observed",button,up,source:source);
             if(ShouldForward(m.ExtraInfo))
             {
                 var e=(uint)message switch
@@ -84,8 +90,21 @@ internal sealed class InputHooks : IDisposable
                 // must not turn an already queued move into a screen-wide jump.
                 if(e.Kind=="move"&&NativeMethods.GetCursorPos(out var origin))
                     e=e with {PointerOriginX=origin.X,PointerOriginY=origin.Y};
-                try { if(e.Kind!=null && _handle(e)) return 1; }
-                catch(Exception ex){ _log($"输入处理失败：{ex.Message}"); }
+                try
+                {
+                    if(e.Kind!=null && _handle(e))
+                    {
+                        if(button!=0)_trace?.Record("routed",button,up,source:source);
+                        return 1;
+                    }
+                }
+                catch(Exception ex){ _trace?.Record("hook-error"); _log($"输入处理失败：{ex.Message}"); }
+            }
+            if(button!=0&&_trace!=null)
+            {
+                var result=NativeMethods.CallNextHookEx(_mouse,code,message,data);
+                _trace.Record("hook",button,up,source:source,result:result==0?0:1);
+                return result;
             }
         }
         return NativeMethods.CallNextHookEx(_mouse,code,message,data);
@@ -94,14 +113,18 @@ internal sealed class InputHooks : IDisposable
     {
         if(code>=0)
         {
+            _trace?.KeyActivity();
             var k=Marshal.PtrToStructure<NativeMethods.KeyHook>(data);
             if(ShouldForward(k.ExtraInfo))
             {
                 int vk=(int)k.VirtualKey;
                 bool up=(k.Flags&0x80)!=0;
-                if(up) _physicalKeys.Remove(vk); else _physicalKeys.Add(vk);
+                bool first=!up&&_physicalKeys.Add(vk);
+                if(up)_physicalKeys.Remove(vk);
                 bool ctrl=_physicalKeys.Contains(0xA2)||_physicalKeys.Contains(0xA3)||_physicalKeys.Contains(0x11);
                 bool alt=_physicalKeys.Contains(0xA4)||_physicalKeys.Contains(0xA5)||_physicalKeys.Contains(0x12);
+                // Observe only; never reserve or swallow the external recorder's shortcut.
+                if(first&&InputDiagnostics.IsMark(vk,_physicalKeys))_trace?.Mark();
                 try
                 {
                     if(!up && ctrl && alt && (vk==0x13 || vk==0x24))

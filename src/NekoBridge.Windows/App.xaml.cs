@@ -29,6 +29,17 @@ public partial class App : Application
         }
         Velopack.VelopackApp.Build().SetAutoApplyOnStartup(false)
             .OnBeforeUninstallFastCallback(_ => RemoveStartup()).Run();
+        if(args is ["--input-reports"])
+        {
+            try
+            {
+                string folder=Input.InputDiagnostics.DirectoryPath;
+                Directory.CreateDirectory(folder);
+                Process.Start(new ProcessStartInfo(folder){UseShellExecute=true});
+            }
+            catch(Exception ex){LogFailure(ex);Environment.ExitCode=1;}
+            return;
+        }
         bool scheduled = args is [AdministratorStartup.LoginArgument];
         bool startup = scheduled || DataLocation.IsStartupInvocation(args);
         bool background = startup || args is ["--background", ..];

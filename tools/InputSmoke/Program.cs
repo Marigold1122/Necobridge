@@ -114,3 +114,22 @@ Console.WriteLine("PASS wheel consumed UP, with/without later left click, held r
     }
     Console.WriteLine("PASS paused entry, lost-owner click/key recovery and sequenced handback");
 }
+
+// No live hooks or injection. Replay a down that passed and an up that did not.
+{
+    var watch=new ButtonWatch();
+    if(watch.Observe(new(0,"hook",2,false,Source:"Neko"))!=null ||
+        watch.Observe(new(2687,"hook",2,true,Source:"Neko",Result:1))!="按松拦截不一致" ||
+        watch.Sample(2800,true)!=null||watch.Sample(3000,true)!=null||watch.Sample(3200,true)!="已松开但系统仍按住"||
+        watch.Sample(12000,false)!="按住状态恢复")throw new Exception("Right click replay");
+    for(int i=0;i<3;i++)
+    {
+        watch.Observe(new(13000+i*300,"hook",1,false,Result:1));
+        if((watch.Observe(new(13100+i*300,"hook",1,true,Result:1))!=null)!=(i==2))throw new Exception("Blocked clicks");
+    }
+    var raw=new ButtonWatch();
+    foreach(int t in new[]{100,400,800})raw.Observe(new(t,"raw",1));
+    if(raw.Sample(1000,false)!=null||raw.Sample(1300,false)==null)throw new Exception("Raw mismatch");
+    Console.WriteLine("PASS asymmetric release, stuck/recovery, repeated block and missing hooks");
+}
+DiagnosticSmoke.Run();
