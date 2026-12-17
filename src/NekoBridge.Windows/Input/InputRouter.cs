@@ -392,7 +392,11 @@ internal sealed class InputRouter : IDisposable
                     _localSourcePress=fileDragId;_localSourceEnded=false;
                     SessionSourceHeld?.Invoke(_node.LocalId,fileDragId);
                 }
-                foreach(var key in _physicalKeys)NativeMethods.InjectKey(key.Key,key.Value.Scan,true,key.Value.Extended);
+                foreach(var key in _physicalKeys)
+                {
+                    NativeMethods.InjectKey(key.Key,key.Value.Scan,true,key.Value.Extended);
+                    _trace?.Key("key-depart",key.Key,true,false);
+                }
                 foreach(int button in _physicalButtons)if(!fileDrag||button!=1)InjectButton(button,true);
                 if(captureInBackground&&fileDragSource==_node.LocalId&&_capturedSourceId==fileDragId)ParkCursor();
                 else if(!nativeDrag&&target!=_node.LocalId&&!(captureInBackground&&fileDragSource==_node.LocalId))
@@ -412,7 +416,11 @@ internal sealed class InputRouter : IDisposable
                 NativeMethods.MoveCursor(Left+x,Top+y);
                 ObserveLocalPointer(Left+x,Top+y);
                 _localReturnPoint=null;
-                foreach(var key in _physicalKeys)NativeMethods.InjectKey(key.Key,key.Value.Scan,false,key.Value.Extended);
+                foreach(var key in _physicalKeys)
+                {
+                    NativeMethods.InjectKey(key.Key,key.Value.Scan,false,key.Value.Extended);
+                    _trace?.Key("key-restore",key.Key,false,false);
+                }
                 foreach(int button in _physicalButtons)if(!(nativeDrag||fileDrag)||button!=1)InjectButton(button,false);
             }
             else
@@ -725,7 +733,11 @@ internal sealed class InputRouter : IDisposable
                         if(_receivedKeys.Add(m.X)&&_trace?.IsMark(m.X,_receivedKeys)==true)_trace?.Mark();
                     }
                     else _receivedKeys.Remove(m.X);
-                    NativeMethods.InjectKey(m.X,m.Y,(m.Flags&1)!=0,(m.Flags&2)!=0);break;
+                    try{NativeMethods.InjectKey(m.X,m.Y,(m.Flags&1)!=0,(m.Flags&2)!=0);}
+                    catch{_trace?.Record("inject-error",seq:m.InputSequence);throw;}
+                    _trace?.Key("key-remote",m.X,(m.Flags&1)!=0,(m.Flags&1)==0&&
+                        (_receivedKeys.Contains(0x11)||_receivedKeys.Contains(0xA2)||_receivedKeys.Contains(0xA3)),m.InputSequence);
+                    break;
                 case "button":
                     if(m.Data is <1 or >5||m.Flags is <0 or >1)throw new InvalidOperationException("远端鼠标事件无效");
                     bool up=m.Flags==1;
@@ -756,7 +768,7 @@ internal sealed class InputRouter : IDisposable
     {
         foreach(int key in _receivedKeys.ToArray())
         {
-            try{NativeMethods.InjectKey(key,0,true,key is 0xA3 or 0xA5 or 0x25 or 0x26 or 0x27 or 0x28 or 0x2D or 0x2E or 0x24 or 0x23 or 0x21 or 0x22);}catch(Exception ex){_log(ex.Message);}
+            try{NativeMethods.InjectKey(key,0,true,key is 0xA3 or 0xA5 or 0x25 or 0x26 or 0x27 or 0x28 or 0x2D or 0x2E or 0x24 or 0x23 or 0x21 or 0x22);_trace?.Key("key-cleanup",key,true,false);}catch(Exception ex){_log(ex.Message);}
         }
         foreach(int button in _receivedButtons.ToArray())
         {

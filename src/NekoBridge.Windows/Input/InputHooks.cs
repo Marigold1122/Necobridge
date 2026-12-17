@@ -67,6 +67,7 @@ internal sealed class InputHooks : IDisposable
             bool up=message is 0x202 or 0x205;
             string source=m.ExtraInfo==NativeMethods.Marker?"Neko":m.ExtraInfo==0x53544152?"StarPie":(m.Flags&1)!=0?"injected":"local";
             if(button!=0&&!up)_trace?.Press(m.Position.X,m.Position.Y,button==1);
+            if(button==1&&!up&&_trace!=null&&NativeMethods.GetAsyncKeyState(0x2E)<0)_trace.Record("左击时Delete按住");
             if(button!=0)_trace?.Record("observed",button,up,source:source);
             if(ShouldForward(m.ExtraInfo))
             {
@@ -125,11 +126,13 @@ internal sealed class InputHooks : IDisposable
                 bool ctrl=_physicalKeys.Contains(0xA2)||_physicalKeys.Contains(0xA3)||_physicalKeys.Contains(0x11);
                 bool alt=_physicalKeys.Contains(0xA4)||_physicalKeys.Contains(0xA5)||_physicalKeys.Contains(0x12);
                 // Observe only; never reserve or swallow the external recorder's shortcut.
+                _trace?.Key((k.Flags&0x10)!=0?"key-injected":"key-local",vk,up,!up&&ctrl);
                 if(first&&_trace?.IsMark(vk,_physicalKeys)==true)_trace?.Mark();
                 try
                 {
                     if(!up && ctrl && alt && (vk==0x13 || vk==0x24))
                     {
+                        _trace?.Mark();
                         _handle(new PhysicalInput("emergency",SourceInjected:(k.Flags&0x10)!=0,SourceExtraInfo:k.ExtraInfo));
                         return 1;
                     }

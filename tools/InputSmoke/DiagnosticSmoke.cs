@@ -43,6 +43,37 @@ internal static class DiagnosticSmoke
             d.Mark();d.Step(t+18000,false,false,0,"0",false);
             if(!folder.GetFiles().Any(f=>File.ReadAllText(f.FullName).Contains("队列丢弃(累计)=952")))throw new Exception("Bounded queue");
             if(folder.GetFiles("*.txt").Length!=20)throw new Exception("Rotation");
+            foreach(int vk in new[]{0x2E,0x41,0x43,0x56})
+            {
+                if(vk!=0x2E&&MacroWatch.Name(vk)!=null)throw new Exception("Bare letter leaked");
+                var watch=new MacroWatch();
+                string name=MacroWatch.Name(vk,true)??throw new Exception("Missing action");
+                for(int i=0;i<6;i++)
+                {
+                    var trace=new InputTrace(i*200,"key-local",Source:name);
+                    if(watch.Observe(trace with{Up=true})!=null||watch.Observe(trace with{Stage="key-sent"})!=null||
+                        (watch.Observe(trace)!=null)!=(i==5))throw new Exception("Macro threshold");
+                }
+            }
+            var repeat=new RepeatCounter();
+            for(int i=0;i<5;i++)if(repeat.Update(i*100,false,0,"V")!=null)throw new Exception("Early alert");
+            if(repeat.Update(1001,false,0,"V")!=null)throw new Exception("Expired burst");
+            for(int i=0;i<5;i++){repeat.Update(1010+i,true,0,"V");var info=repeat.Update(1010+i,false,0,"V");if(i==4&&info?.Contains("期间松开=5")!=true)throw new Exception("Cycles");}
+            using(var macro=new InputDiagnostics(folder.FullName,()=>"receiver",log.Add,false))
+            {
+                macro.RawSide(12345678,8);macro.RawSide(12345678,9);
+                for(int i=0;i<6;i++)macro.RawKey(87654321,0x56,false);
+                macro.RawKey(87654321,0x56,true);
+                macro.Key("key-local",0x56,false,false,999999);
+                macro.Key("key-local",0x42,false,true,888888);
+                macro.Packet("sent",packet with{Kind="key",X=0x2E,InputSequence=123456});
+                for(int i=0;i<6;i++)macro.Key("key-remote",0x56,false,true,100+i);
+                macro.Step(Environment.TickCount64,false,false,0,"0",false);
+                var report=folder.GetFiles("*.txt").Select(file=>File.ReadAllText(file.FullName)).Single(x=>x.Contains("粘贴 1秒内"));
+                if(!report.Contains("D1 X2+")||!report.Contains("D1 X2-")||!report.Contains("key-raw-D2 V 重复后首次松开")||!report.Contains("期间松开=0")||report.Contains("87654321"))throw new Exception("Raw repeat privacy");
+                if(report.Contains("999999")||report.Contains("888888")||!report.Contains("key-sent Delete+ seq=123456")||!report.Contains("粘贴 按下=6"))throw new Exception("Macro report");
+            }
+            Console.WriteLine("PASS macro thresholds, stage deduplication, automatic snapshots and bare letter privacy");
             using var failed=new InputDiagnostics(folder.GetFiles().First().FullName,()=>"busy",log.Add,false);
             failed.Record("queue-full");failed.Step(t,false,false,0,"0",false);
             if(!log.Last().Contains("保存失败"))throw new Exception("Disk error not reported");
