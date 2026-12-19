@@ -38,6 +38,7 @@ public partial class MainWindow : Window
     private HistoryWindow? _historyWindow;
     private readonly ObservableCollection<string> _logs=new();
     private readonly CancellationTokenSource _lifetime=new();
+    private readonly DesktopReadiness _desktop=new();
     private readonly Forms.NotifyIcon _tray;
     private readonly DispatcherTimer _pairingTimer;
     private bool _initialized,_quitting,_uiReady,_started;
@@ -86,6 +87,7 @@ public partial class MainWindow : Window
         RefreshStartupSwitches();
         DarkCheck.IsChecked=_state.Settings.DarkTheme;
         ApplyTheme(_state.Settings.DarkTheme);
+        var taskbar=DesktopReadiness.Taskbar;
         _tray=new Forms.NotifyIcon{Text="NekoBridge · 局域网键鼠共享",Icon=new System.Drawing.Icon(Application.GetResourceStream(new Uri("pack://application:,,,/Assets/nekobridge.ico")).Stream),Visible=true};
         var menu=new Forms.ContextMenuStrip();
         menu.Items.Add("显示 NekoBridge",null,(_,_)=>UI(ShowWindow));
@@ -96,7 +98,8 @@ public partial class MainWindow : Window
         menu.Items.Add("退出 NekoBridge",null,(_,_)=>UI(Quit));
         _tray.ContextMenuStrip=menu;_tray.DoubleClick+=(_,_)=>UI(ShowWindow);
         _pairingTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};
-        _pairingTimer.Tick+=(_,_)=>{if(IsVisible)RefreshStatus();};
+        CheckDesktop(taskbar,initial:true);
+        _pairingTimer.Tick+=(_,_)=>{CheckDesktop(DesktopReadiness.Taskbar);if(IsVisible)RefreshStatus();};
         _pairingTimer.Start();
         IsVisibleChanged+=(_,_)=>RefreshPresentationResources();
         StateChanged+=(_,_)=>RefreshPresentationResources();
@@ -106,6 +109,27 @@ public partial class MainWindow : Window
         RefreshPresentationResources();
         _=CheckUpdatesAsync();
         Loaded+=(_,_)=>{NavConn.IsChecked=true;Nav_Checked(NavConn,new RoutedEventArgs());Layout();};
+    }
+    private void CheckDesktop(nint taskbar,bool initial=false)
+    {
+        var shell=DesktopReadiness.GetShellWindow();
+        var state=_desktop.Observe(shell,taskbar,Environment.TickCount64);
+        if(initial||state.ShellChanged)
+        {
+            _drag.DesktopChanged(shell);
+            if(DragSourceAccess.Elevated)
+                DragDiagnostics.Stage(Guid.Empty,shell==0?"desktop-shell-waiting":"desktop-shell-detected");
+        }
+        if(state.Warn&&DragSourceAccess.Elevated)
+        {
+            DragDiagnostics.Stage(Guid.Empty,"desktop-shell-pending");
+            ShowOperationStatus("正在等待 Windows 桌面，文件拖放暂不可用。其他共享功能不受影响。");
+        }
+        if(!initial&&state.RefreshTray)
+        {
+            try{_tray.Visible=false;_tray.Visible=true;}
+            catch(Win32Exception ex){App.LogFailure(ex);LogOnly("恢复托盘图标失败："+ex.Message);}
+        }
     }
     internal void InitializeInBackground(string? startupWarning)
     {

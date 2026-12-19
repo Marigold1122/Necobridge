@@ -1,4 +1,5 @@
 using NekoBridge.Storage;
+using NekoBridge.Windows.DragDrop;
 
 static void Check(bool condition,string scenario)
 {
@@ -38,6 +39,17 @@ if (args is ["--task"])
     Console.WriteLine("PASS isolated Windows login task registration, reuse, elevated process launch and cleanup");
 }
 
+var desktop=new DesktopReadiness();
+Check(desktop.Observe(0,0,0)==(false,false,false),"early login");
+Check(desktop.Observe(0,0,15000)==(false,false,true),"late shell warning");
+Check(desktop.Observe(0,0,17000)==(false,false,false),"no repeated warning");
+Check(desktop.Observe(1,0,18000)==(true,false,false),"desktop before taskbar");
+Check(desktop.Observe(1,2,19000)==(false,true,false),"taskbar ready");
+Check(desktop.Observe(1,2,20000)==(false,false,false),"stable");
+Check(desktop.Observe(3,4,21000)==(true,true,false),"fast restart");
+Check(desktop.Observe(0,0,22000)==(true,false,false),"Explorer exits");
+Check(desktop.Observe(5,6,23000)==(true,true,false),"Explorer returns");
+Console.WriteLine("PASS delayed desktop, taskbar, stable state and Explorer restart");
 string exe=@"D:\Program Files (x86)\neko\NekoBridge.exe";
 Check(DataLocation.StartupCommand(exe,true)==$"\"{exe}\" --startup","Run entry launches without an elevation argument");
 Check(DataLocation.StartupCommand(exe,false)==null,"disabled startup has no Run entry");

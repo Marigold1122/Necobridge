@@ -52,7 +52,63 @@ public sealed class NativeDragBridge : IDisposable
     {
         this.node = node ?? throw new ArgumentNullException(nameof(node));
         _=WarmFeedbackAsync();
-        if(DragSourceAccess.RequiresDesktopWorker())preparedCapture=DesktopDragCapture.PrepareAsync(lifetime.Token);
+        DesktopChanged(DesktopReadiness.GetShellWindow());
+    }
+    private nint desktop;
+    internal void DesktopChanged(nint shell)
+    {
+        if(!DragSourceAccess.Elevated)return;
+        lock(gate)
+        {
+            if(disposed||desktop==shell)return;
+            desktop=shell;
+            if(preparedCapture is {} old){preparedCapture=null;_=DisposePreparedCaptureAsync(old);}
+            if(shell==0)return;
+            var token=lifetime.Token;
+            _=Task.Run(()=>WarmDesktopAsync(shell,token),token);
+        }
+    }
+    private async Task WarmDesktopAsync(nint shell,CancellationToken token)
+    {
+        // Explorer can own a desktop before its automation service accepts requests.
+        for(int attempt=0;attempt<5;attempt++)
+        {
+            Task<DesktopDragCapture.PreparedCapture>? pending=null;
+            try
+            {
+                if(attempt>0)await Task.Delay(250<<(attempt-1),token).ConfigureAwait(false);
+                if(token.IsCancellationRequested||DesktopReadiness.GetShellWindow()!=shell)return;
+                if(!DragSourceAccess.RequiresDesktopWorker())return;
+                lock(gate)
+                {
+                    if(disposed||desktop!=shell||preparedCapture!=null)return;
+                    preparedCapture=pending=DesktopDragCapture.PrepareAsync(token);
+                }
+                await pending.ConfigureAwait(false);
+                if(!token.IsCancellationRequested)
+                {
+                    DragDiagnostics.Stage(Guid.Empty,"desktop-warmup-ready");
+                    SafeLog("桌面拖放预热完成。");
+                }
+                return;
+            }
+            catch(Exception ex)
+            {
+                lock(gate)
+                {
+                    if(disposed||desktop!=shell||token.IsCancellationRequested)return;
+                    if(pending!=null&&preparedCapture!=pending)return; // taken by a real drag
+                    if(pending!=null)preparedCapture=null;
+                }
+                if(ex is UnauthorizedAccessException||attempt==4)
+                {
+                    DragDiagnostics.Failure("desktop-warmup",ex);
+                    ReportCopyFailure("桌面拖放预热失败，拖放时将重新检查："+ex.Message);
+                    return;
+                }
+                SafeLog("等待桌面拖放服务："+ex.Message);
+            }
+        }
     }
     internal NativeDragBridge(Action<string> log,Action<string>? reportCopyFailure=null)
     {
@@ -153,7 +209,13 @@ public sealed class NativeDragBridge : IDisposable
         if (DragSourceAccess.RequiresDesktopWorker())
         {
             Task<DesktopDragCapture.PreparedCapture> worker;
-            lock(gate){worker=preparedCapture??DesktopDragCapture.PrepareAsync(lifetime.Token);preparedCapture=null;}
+            lock(gate)
+            {
+                if(disposed)throw new ObjectDisposedException(nameof(NativeDragBridge));
+                worker=preparedCapture is {IsFaulted:false,IsCanceled:false} ready?ready:DesktopDragCapture.PrepareAsync(lifetime.Token);
+                if(preparedCapture is {IsFaulted:true} failed)_=failed.Exception;
+                preparedCapture=null;
+            }
             try
             {
                 var prepared=await worker.WaitAsync(ct).ConfigureAwait(false);
@@ -162,7 +224,7 @@ public sealed class NativeDragBridge : IDisposable
             finally
             {
                 _=DisposePreparedCaptureAsync(worker);
-                lock(gate){if(!disposed)preparedCapture=DesktopDragCapture.PrepareAsync(lifetime.Token);}
+                lock(gate){if(!disposed&&preparedCapture==null)preparedCapture=DesktopDragCapture.PrepareAsync(lifetime.Token);}
             }
         }
         SourceDropCapture? pending = null;

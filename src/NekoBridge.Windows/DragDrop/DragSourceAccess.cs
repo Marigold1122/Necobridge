@@ -42,7 +42,7 @@ internal static class DragSourceAccess
         // Use the existing desktop shell's primary token. TokenLinkedToken may
         // only have identification rights, and an over-the-shoulder elevation
         // may be running under a different account than the desktop shell.
-        if (GetWindowThreadProcessId(GetShellWindow(), out uint pid) == 0)
+        if (GetWindowThreadProcessId(DesktopReadiness.GetShellWindow(), out uint pid) == 0)
             throw new InvalidOperationException("找不到当前 Windows 桌面外壳。");
         using var shell = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
         if (shell.IsInvalid || !OpenProcessToken(shell, 0x0A, out var token)) // TOKEN_DUPLICATE | TOKEN_QUERY
@@ -100,7 +100,7 @@ internal static class DragSourceAccess
             int hwnd = 0;
             desktop = ((dynamic)windows).FindWindowSW(ref location, ref root, 8, out hwnd, 1); // SWC_DESKTOP | SWFO_NEEDDISPATCH
             if (desktop == null || GetWindowThreadProcessId(new IntPtr(hwnd), out uint desktopPid) == 0
-                || GetWindowThreadProcessId(GetShellWindow(), out uint shellPid) == 0 || desktopPid != shellPid)
+                || GetWindowThreadProcessId(DesktopReadiness.GetShellWindow(), out uint shellPid) == 0 || desktopPid != shellPid)
                 throw new InvalidOperationException("无法确认资源管理器桌面身份。");
             view = ((dynamic)desktop).Document;
             shell = ((dynamic)view).Application;
@@ -174,7 +174,6 @@ internal static class DragSourceAccess
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint pid);
-    [DllImport("user32.dll")] private static extern nint GetShellWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint pid);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool QueryFullProcessImageName(SafeProcessHandle process,int flags,StringBuilder path,ref int length);

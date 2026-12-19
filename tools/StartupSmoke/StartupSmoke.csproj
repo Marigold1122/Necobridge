@@ -7,6 +7,7 @@
     <DefineConstants>$(DefineConstants);STARTUP_SMOKE</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/NekoBridge.Windows/DragDrop/DesktopReadiness.cs" Link="DesktopReadiness.cs" />
     <Compile Include="../../src/NekoBridge.Windows/Storage/AdministratorStartup.cs" Link="AdministratorStartup.cs" />
     <Compile Include="../../src/NekoBridge.Windows/Storage/DataLocation.cs" Link="DataLocation.cs" />
   </ItemGroup>
